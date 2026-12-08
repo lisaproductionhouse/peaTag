@@ -1,0 +1,11 @@
+[package]
+name = "peatag"
+version = "0.1.0"
+edition = "2021"
+description = "peaTag – giao diện desktop viết bằng GPUI (bước 1: bố cục + dữ liệu giả lập)"
+publish = false
+
+[dependencies]
+# GPUI – framework UI tăng tốc GPU của Zed, bản phát hành trên crates.io.
+gpui = "0.2"
+anyhow = "1"
