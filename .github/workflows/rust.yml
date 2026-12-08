@@ -1,0 +1,29 @@
+name: Build peaTag Windows
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
+
+      - name: Cai dat Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache thu vien Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Bien dich file chay (.exe)
+        run: cargo build --release
+
+      - name: Dong goi file peaTag.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: peaTag-Windows
+          path: target/release/*.exe
