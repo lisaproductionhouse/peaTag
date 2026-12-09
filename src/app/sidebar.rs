@@ -145,7 +145,7 @@ impl PeaTagApp {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .when(added > 0, |el| el.child(div().text_color(t.success).child(format!("+{added}"))))
-                    .when(modified > 0, |el| el.child(div().text_color(t.warning).child(format!("~{modified}"))))
+                    .when(modified > 0, |el| el.child(div().text_color(t.info).child(format!("~{modified}"))))
                     .when(removed > 0, |el| el.child(div().text_color(t.danger).child(format!("−{removed}"))))
                     .into_any_element()
             }

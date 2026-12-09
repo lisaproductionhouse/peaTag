@@ -1,6 +1,6 @@
 //! Thanh điều khiển dưới cùng: ngôn ngữ xuất, tùy chọn, bảng thống kê và nút hành động chính.
 
-use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight, Hsla, SharedString};
 
 use super::{Mode, PeaTagApp};
 use crate::mock::Lang;
@@ -50,50 +50,34 @@ impl PeaTagApp {
         let options = div()
             .flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(16.))
             .child(
-                toggle("opt-keep-format", "Giữ định dạng", self.options.keep_format, &t).on_click(cx.listener(
+                toggle("opt-online-api", "API dịch online", self.options.online_api, &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        this.options.keep_format = !this.options.keep_format;
+                        this.options.online_api = !this.options.online_api;
                         cx.notify();
                     },
                 )),
             )
             .child(
-                toggle("opt-skip-code", "Bỏ qua script/style", self.options.skip_code, &t).on_click(cx.listener(
+                toggle("opt-lang-suffix", "Hậu tố ngôn ngữ", self.options.lang_suffix, &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        this.options.skip_code = !this.options.skip_code;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                toggle("opt-backup", "Sao lưu tệp cũ", self.options.backup, &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.options.backup = !this.options.backup;
+                        this.options.lang_suffix = !this.options.lang_suffix;
                         cx.notify();
                     },
                 )),
             );
 
-        // Bảng thống kê 2×2.
-        let tags: usize = self.files.iter().map(|f| f.tags).sum();
-        let strings: usize = self.files.iter().map(|f| f.strings).sum();
-        let output = self.export_count();
-        let (last_label, last_value) = match self.mode {
-            Mode::Create => ("Tệp sẽ xuất", fmt_int(output)),
-            Mode::Update => {
-                let changes = self
-                    .files
-                    .iter()
-                    .map(|f| {
-                        let (added, modified, removed) = f.change_counts();
-                        added + modified + removed
-                    })
-                    .sum::<usize>();
-                ("Thay đổi", fmt_int(changes))
-            }
+        // Bảng thống kê 2×2 theo trạng thái bản dịch. Tắt API dịch online thì các đoạn
+        // cần dịch online chuyển sang "Chưa dịch".
+        let counts = self.translation_stats();
+        let online_on = self.options.online_api;
+        let (online_value, online_color) = if online_on {
+            (fmt_int(counts.online), t.text)
+        } else {
+            ("Tắt".to_string(), t.text_subtle)
         };
+        let missing_color = if counts.missing > 0 { t.warning } else { t.text };
         let stats = div()
             .flex()
             .gap(px(18.))
@@ -103,19 +87,20 @@ impl PeaTagApp {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(stat("Tệp đã nạp", fmt_int(self.files.len()), &t))
-                    .child(stat("Thẻ HTML", fmt_int(tags), &t)),
+                    .child(stat("Khớp từ điển", fmt_int(counts.dict), t.text, &t))
+                    .child(stat("Dịch online", online_value, online_color, &t)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(stat("Chuỗi văn bản", fmt_int(strings), &t))
-                    .child(stat(last_label, last_value, &t)),
+                    .child(stat("Bỏ qua", fmt_int(counts.skipped), t.text, &t))
+                    .child(stat("Chưa dịch", fmt_int(counts.missing), missing_color, &t)),
             );
 
         // Nút hành động chính, kèm lý do khi chưa bấm được.
+        let output = self.export_count();
         let reason = if self.files.is_empty() {
             Some("Nạp ít nhất một tệp .html")
         } else if self.export_langs.is_empty() {
@@ -212,13 +197,13 @@ fn divider(t: &Theme) -> impl IntoElement {
     div().flex_none().w(px(1.)).h(px(44.)).bg(t.border)
 }
 
-fn stat(label: &'static str, value: String, t: &Theme) -> impl IntoElement {
+fn stat(label: &'static str, value: String, value_color: Hsla, t: &Theme) -> impl IntoElement {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(12.))
-        .w(px(124.))
+        .w(px(132.))
         .child(div().text_color(t.text_muted).child(label))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(value))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(value_color).child(value))
 }

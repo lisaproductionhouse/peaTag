@@ -11,7 +11,7 @@ use gpui::{
     Subscription, Window,
 };
 
-use crate::mock::{self, FileStatus, Lang, MockFile};
+use crate::mock::{self, Change, FileStatus, Lang, MockFile, TrStatus};
 use crate::theme::{ActiveTheme, Theme, ThemeMode, ThemePref};
 use crate::ui::components::{fmt_int, icon, icon_button};
 use crate::ui::icons::Icon;
@@ -53,9 +53,19 @@ enum PaneView {
 }
 
 struct ExportOptions {
-    keep_format: bool,
-    skip_code: bool,
-    backup: bool,
+    /// Dùng API dịch online cho các đoạn không khớp từ điển.
+    online_api: bool,
+    /// Đặt tên tệp xuất theo hậu tố (`about.vi.html`) thay vì thư mục ngôn ngữ (`vi/about.html`).
+    lang_suffix: bool,
+}
+
+/// Số đoạn theo trạng thái bản dịch, tính trên các tệp hợp lệ × ngôn ngữ đích đang chọn.
+#[derive(Default)]
+struct TranslationStats {
+    dict: usize,
+    online: usize,
+    skipped: usize,
+    missing: usize,
 }
 
 enum ToastKind {
@@ -110,11 +120,11 @@ impl PeaTagApp {
             files: mock::sample_files(),
             selected: Some(0),
             filter: Filter::All,
-            export_langs: vec![Lang::En, Lang::Cn],
-            preview_lang: Lang::En,
+            export_langs: vec![Lang::Vi, Lang::Zh, Lang::Ja],
+            preview_lang: Lang::Vi,
             view: PaneView::Code,
             sync_scroll: true,
-            options: ExportOptions { keep_format: true, skip_code: true, backup: false },
+            options: ExportOptions { online_api: true, lang_suffix: true },
             theme_pref: ThemePref::System,
             samples_added: 0,
             toast: None,
@@ -312,12 +322,42 @@ impl PeaTagApp {
             Mode::Create => "Đã xuất",
             Mode::Update => "Đã cập nhật",
         };
-        let backup = if self.options.backup { ", có sao lưu bản cũ" } else { "" };
+        let missing = self.translation_stats().missing;
+        let note = if missing > 0 {
+            format!(", {} đoạn chưa dịch giữ nguyên tiếng Anh", fmt_int(missing))
+        } else {
+            String::new()
+        };
         self.toast = Some(Toast::success(format!(
-            "{verb} {} tệp ({langs}){backup}",
+            "{verb} {} tệp ({langs}){note}",
             fmt_int(count)
         )));
         cx.notify();
+    }
+
+    /// Đếm đoạn theo trạng thái bản dịch (bỏ qua tệp lỗi, đoạn đã xoá và ngôn ngữ gốc).
+    fn translation_stats(&self) -> TranslationStats {
+        let mut stats = TranslationStats::default();
+        let targets: Vec<Lang> = self
+            .export_langs
+            .iter()
+            .copied()
+            .filter(|lang| *lang != Lang::SOURCE)
+            .collect();
+        for file in self.files.iter().filter(|f| f.status != FileStatus::Error) {
+            for segment in file.segments.iter().filter(|s| s.change != Change::Removed) {
+                for &lang in &targets {
+                    match segment.output(lang, self.options.online_api).1 {
+                        TrStatus::Dict => stats.dict += 1,
+                        TrStatus::Online => stats.online += 1,
+                        TrStatus::Skip => stats.skipped += 1,
+                        TrStatus::Missing => stats.missing += 1,
+                        TrStatus::Source => {}
+                    }
+                }
+            }
+        }
+        stats
     }
 
     fn render_toast(&self, toast: &Toast, t: &Theme, cx: &Context<Self>) -> impl IntoElement {

@@ -209,7 +209,7 @@ pub fn change_colors(change: Change, t: &Theme) -> Option<(Hsla, Hsla)> {
     match change {
         Change::Same => None,
         Change::Added => Some((t.success, t.success_soft)),
-        Change::Modified => Some((t.warning, t.warning_soft)),
+        Change::Modified => Some((t.info, t.info_soft)),
         Change::Removed => Some((t.danger, t.danger_soft)),
     }
 }
