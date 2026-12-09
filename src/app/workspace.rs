@@ -419,7 +419,7 @@ fn code_line(number: usize, mark: Option<Change>, indent: f32, content: StyledTe
 fn page_view(id: ElementId, file: &MockFile, rows: &[Row], lang: Lang, scroll: &ScrollHandle, t: &Theme) -> AnyElement {
     let title = rows
         .iter()
-        .find(|row| &*row.tag == "title")
+        .find(|row| row.tag.as_ref() == "title")
         .map(|row| row.text.clone())
         .unwrap_or_else(|| file.name.clone());
     let url = format!("pea.studio/{}{}", lang.url_prefix(), file.rel_path());
@@ -497,7 +497,7 @@ fn page_view(id: ElementId, file: &MockFile, rows: &[Row], lang: Lang, scroll: &
                         .gap(px(4.))
                         .px(px(12.))
                         .py(px(16.))
-                        .children(rows.iter().filter(|row| &*row.tag != "title").map(|row| page_block(row, t))),
+                        .children(rows.iter().filter(|row| row.tag.as_ref() != "title").map(|row| page_block(row, t))),
                 ),
         )
         .into_any_element()
@@ -505,7 +505,7 @@ fn page_view(id: ElementId, file: &MockFile, rows: &[Row], lang: Lang, scroll: &
 
 fn page_block(row: &Row, t: &Theme) -> impl IntoElement {
     let text = row.text.clone();
-    let content: AnyElement = match &*row.tag {
+    let content: AnyElement = match row.tag.as_ref() {
         "h1" => div()
             .text_size(px(22.))
             .line_height(px(29.))
