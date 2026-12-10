@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn units_shown_in_the_interface_are_exactly_what_apply_translation_visits() {
-        let html = r#"<html><head><title data-editable="seo-title">Page title</title>
+        let html = r##"<html><head><title data-editable="seo-title">Page title</title>
             <meta name="description" content="Meta description text" data-editable="seo-meta-description"></head>
             <body>
             <p data-builder-id="page_text_1" data-editable="text">Xin <b>chao</b> ban</p>
@@ -862,7 +862,7 @@ mod tests {
             <a data-editable="link" href="#" title="Go home">Home</a>
             <img data-editable="image" src="a.png" alt="Logo">
             <p>Not tagged</p>
-            </body></html>"#;
+            </body></html>"##;
 
         let mut visited: Vec<String> = Vec::new();
         apply::apply_translation(html, &mut |raw: &str| {
