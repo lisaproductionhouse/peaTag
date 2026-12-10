@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight, Hsla, SharedString};
 
 use super::{Mode, PeaTagApp};
-use crate::mock::Lang;
+use crate::model::Lang;
 use crate::theme::{ActiveTheme, Theme};
 use crate::ui::components::{fmt_int, icon, toggle};
 use crate::ui::icons::Icon;

@@ -1,9 +1,11 @@
 //! peaTag – giao diện desktop (GPUI)
-//! Bước 1: khởi tạo dự án + khung bố cục tổng thể, chạy hoàn toàn bằng dữ liệu giả lập.
+//! Lượt 2: nạp tệp HTML thật, gắn data-builder-id / data-editable, kế thừa ID ở chế độ Cập nhật.
+//! Dịch, xem trước từng dòng và xuất tệp được nối ở các lượt kế tiếp.
 
 mod app;
 mod assets;
-mod mock;
+mod engine;
+mod model;
 mod theme;
 mod ui;
 

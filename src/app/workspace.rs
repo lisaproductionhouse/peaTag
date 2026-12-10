@@ -8,7 +8,7 @@ use gpui::{
 };
 
 use super::{Mode, PaneView, PeaTagApp};
-use crate::mock::{Change, FileStatus, Lang, MockFile, TrStatus};
+use crate::model::{Change, FileEntry, FileStatus, Lang, TrStatus};
 use crate::theme::{mono_font, ActiveTheme, Theme};
 use crate::ui::components::{
     button, change_colors, empty_state, icon, icon_button, pill, segment, segmented, status_colors,
@@ -50,8 +50,8 @@ impl PeaTagApp {
                     )
                     .child(
                         div().pt(px(8.)).child(
-                            button("load-samples", "Nạp tệp mẫu", &t)
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.load_samples(cx))),
+                            button("empty-pick-files", "Chọn tệp", &t)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
                         ),
                     ),
                 )
@@ -84,7 +84,7 @@ impl PeaTagApp {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, ix: usize, file: &MockFile, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, ix: usize, file: &FileEntry, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let (status_fg, status_bg) = status_colors(file.status, t);
         let (added, modified, removed) = file.change_counts();
         let show_changes = self.mode == Mode::Update && file.status != FileStatus::Error;
@@ -164,7 +164,7 @@ impl PeaTagApp {
 
     fn render_pane(
         &self,
-        file: &MockFile,
+        file: &FileEntry,
         side: Side,
         code_style: &TextStyle,
         t: &Theme,
@@ -174,7 +174,7 @@ impl PeaTagApp {
             (Mode::Create, Side::Left) => Lang::SOURCE,
             _ => self.preview_lang,
         };
-        let output = file.output_path(lang, self.options.lang_suffix);
+        let output = file.output_path(lang);
         let (title, subtitle): (&'static str, SharedString) = match (self.mode, side) {
             (Mode::Create, Side::Left) => ("Bản gốc", format!("{}, chưa gắn thẻ", lang.name()).into()),
             (Mode::Create, Side::Right) => ("Bản xuất", format!("{}, xuất ra {output}", lang.name()).into()),
@@ -198,7 +198,7 @@ impl PeaTagApp {
 
         let rows = blocked
             .is_none()
-            .then(|| build_rows(file, self.mode, side, lang, self.options.online_api));
+            .then(|| build_rows(file, self.mode, side, lang, self.options.online_api, self.options.lang_suffix));
         let missing = rows
             .as_ref()
             .map_or(0, |rows| rows.iter().filter(|row| row.untranslated).count());
@@ -296,7 +296,14 @@ fn marked(change: Change) -> Option<Change> {
 /// - Cập nhật: trái là bản đã xuất (đánh dấu đoạn sửa/xoá), phải là bản mới (đánh dấu đoạn thêm/sửa).
 ///
 /// Ở khung phải, đoạn chưa có bản dịch được gắn cờ `untranslated`.
-fn build_rows(file: &MockFile, mode: Mode, side: Side, lang: Lang, online_api: bool) -> Vec<Row> {
+fn build_rows(
+    file: &FileEntry,
+    mode: Mode,
+    side: Side,
+    lang: Lang,
+    online_api: bool,
+    id_suffix: bool,
+) -> Vec<Row> {
     file.segments
         .iter()
         .filter_map(|seg| {
@@ -312,7 +319,7 @@ fn build_rows(file: &MockFile, mode: Mode, side: Side, lang: Lang, online_api: b
                     (text, mark, status == TrStatus::Missing)
                 }
             };
-            Some(Row { tag: seg.tag, key: seg.key.clone(), text, mark, untranslated })
+            Some(Row { tag: seg.tag, key: seg.key_for(lang, id_suffix), text, mark, untranslated })
         })
         .collect()
 }
@@ -361,14 +368,14 @@ fn html_root(lang: Lang, open: bool, t: &Theme) -> CodeText {
     code
 }
 
-/// Một phần tử HTML; thuộc tính data-pt do peaTag gắn được tô nền màu nhấn.
+/// Một phần tử HTML; thuộc tính data-builder-id do peaTag gắn được tô nền màu nhấn.
 fn html_element(row: &Row, keyed: bool, t: &Theme) -> CodeText {
     let mut code = CodeText::new();
     code.push("<", Some(t.code_punct), None).push(row.tag, Some(t.code_tag), None);
     if keyed {
         let mark = Some(t.accent_soft);
         code.push(" ", None, None)
-            .push("data-pt", Some(t.code_attr), mark)
+            .push("data-builder-id", Some(t.code_attr), mark)
             .push("=\"", Some(t.code_punct), mark)
             .push(&row.key, Some(t.code_value), mark)
             .push("\"", Some(t.code_punct), mark);
@@ -457,7 +464,7 @@ fn code_line(
 }
 
 /// Mô phỏng trang web đã dựng, đặt trong khung trình duyệt.
-fn page_view(id: ElementId, file: &MockFile, rows: &[Row], url: &str, scroll: &ScrollHandle, t: &Theme) -> AnyElement {
+fn page_view(id: ElementId, file: &FileEntry, rows: &[Row], url: &str, scroll: &ScrollHandle, t: &Theme) -> AnyElement {
     let title = rows
         .iter()
         .find(|row| row.tag == "title")

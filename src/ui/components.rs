@@ -5,7 +5,7 @@ use gpui::{
     div, prelude::*, px, svg, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Svg,
 };
 
-use crate::mock::{Change, FileStatus};
+use crate::model::{Change, FileStatus};
 use crate::theme::Theme;
 use crate::ui::icons::Icon;
 

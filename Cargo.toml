@@ -2,10 +2,21 @@
 name = "peatag"
 version = "0.1.0"
 edition = "2021"
-description = "peaTag – giao diện desktop viết bằng GPUI (bước 1: bố cục + dữ liệu giả lập)"
+description = "peaTag – giao diện desktop GPUI ghép lõi xử lý HTML thật (lượt 2: nạp tệp, gắn thẻ, kế thừa ID)"
 publish = false
 
 [dependencies]
 # GPUI – framework UI tăng tốc GPU của Zed, bản phát hành trên crates.io.
 gpui = "0.2"
 anyhow = "1"
+
+# --- Lõi xử lý HTML (chuyển từ bản egui; bản egui cũ đã bỏ eframe/egui) ---
+# Quét thư mục tìm .html / .htm khi thả cả thư mục.
+walkdir = "2"
+# Parse / duyệt / sửa cây HTML. Giữ đúng phiên bản của bản egui: bộ ba này phải khớp nhau
+# (scraper 0.27 <-> html5ever 0.39 <-> ego-tree 0.11), đổi riêng lẻ sẽ lỗi biên dịch.
+# Feature "deterministic" giữ thứ tự thuộc tính ổn định để cùng một đầu vào luôn cho cùng một đầu ra.
+scraper = { version = "0.27", features = ["deterministic"] }
+html5ever = "0.39"
+ego-tree = "0.11"
+regex = "1"

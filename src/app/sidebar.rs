@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, SharedString};
 
 use super::{Filter, Mode, PeaTagApp};
-use crate::mock::FileStatus;
+use crate::model::FileStatus;
 use crate::theme::{ActiveTheme, Theme};
 use crate::ui::components::{empty_state, fmt_int, fmt_kb, icon, icon_button, pill, status_colors};
 use crate::ui::icons::Icon;

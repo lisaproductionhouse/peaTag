@@ -1,17 +1,20 @@
-//! View gốc của peaTag: giữ trạng thái giao diện, các thao tác (giả lập)
-//! và ghép 4 khu vực chính: header, sidebar, workspace, footer.
+//! View gốc của peaTag: giữ trạng thái giao diện, nối các thao tác với lõi xử lý thật
+//! (`crate::engine`) và ghép 4 khu vực chính: header, sidebar, workspace, footer.
 
 mod footer;
 mod header;
 mod sidebar;
 mod workspace;
 
+use std::path::PathBuf;
+
 use gpui::{
-    div, prelude::*, px, ClickEvent, Context, ExternalPaths, ScrollHandle, SharedString,
-    Subscription, Window,
+    div, prelude::*, px, ClickEvent, Context, ExternalPaths, PathPromptOptions, ScrollHandle,
+    SharedString, Subscription, Window,
 };
 
-use crate::mock::{self, Change, FileStatus, Lang, MockFile, TrStatus};
+use crate::engine::project::{self, LoadResult, OldFile, Reprocessed};
+use crate::model::{Change, FileEntry, FileStatus, Lang, TrStatus};
 use crate::theme::{ActiveTheme, Theme, ThemeMode, ThemePref};
 use crate::ui::components::{fmt_int, icon, icon_button};
 use crate::ui::icons::Icon;
@@ -55,7 +58,8 @@ enum PaneView {
 struct ExportOptions {
     /// Dùng API dịch online cho các đoạn không khớp từ điển.
     online_api: bool,
-    /// Đặt tên tệp xuất theo hậu tố (`about.vi.html`) thay vì thư mục ngôn ngữ (`vi/about.html`).
+    /// Thêm hậu tố ngôn ngữ (`_vi`) vào `data-builder-id` khi xuất. Tên tệp xuất luôn có hậu tố
+    /// (`about_vi.html`) theo quy tắc của bản egui, bất kể công tắc này.
     lang_suffix: bool,
 }
 
@@ -90,7 +94,7 @@ impl Toast {
 
 pub struct PeaTagApp {
     mode: Mode,
-    files: Vec<MockFile>,
+    files: Vec<FileEntry>,
     selected: Option<usize>,
     filter: Filter,
     export_langs: Vec<Lang>,
@@ -99,7 +103,12 @@ pub struct PeaTagApp {
     sync_scroll: bool,
     options: ExportOptions,
     theme_pref: ThemePref,
-    samples_added: usize,
+    /// Bản đã xuất nhận ra khi thả tệp ở chế độ Cập nhật: làm tham chiếu kế thừa ID, không hiện trong danh sách.
+    old_files: Vec<OldFile>,
+    /// Số tác vụ nạp / gắn thẻ đang chạy nền.
+    busy: usize,
+    /// Tăng mỗi lần gắn thẻ lại toàn bộ, để bỏ kết quả của lượt đã lỗi thời.
+    epoch: u64,
     toast: Option<Toast>,
     scroll_left: ScrollHandle,
     scroll_right: ScrollHandle,
@@ -117,16 +126,20 @@ impl PeaTagApp {
 
         Self {
             mode: Mode::Create,
-            files: mock::sample_files(),
-            selected: Some(0),
+            files: Vec::new(),
+            selected: None,
             filter: Filter::All,
-            export_langs: vec![Lang::Vi, Lang::Zh, Lang::Ja],
-            preview_lang: Lang::Vi,
+            // Cả 4 ngôn ngữ: bản gốc EN cũng cần xuất ra tệp HTML đã gắn ID.
+            export_langs: Lang::ALL.to_vec(),
+            preview_lang: Lang::En,
             view: PaneView::Code,
             sync_scroll: true,
-            options: ExportOptions { online_api: true, lang_suffix: true },
+            // API dịch online mặc định TẮT khi mới khởi động.
+            options: ExportOptions { online_api: false, lang_suffix: true },
             theme_pref: ThemePref::System,
-            samples_added: 0,
+            old_files: Vec::new(),
+            busy: 0,
+            epoch: 0,
             toast: None,
             scroll_left: ScrollHandle::new(),
             scroll_right: ScrollHandle::new(),
@@ -153,6 +166,8 @@ impl PeaTagApp {
         if self.mode != mode {
             self.mode = mode;
             self.reset_scroll();
+            // Đổi chế độ thì ID và các thay đổi phải tính lại (Cập nhật kế thừa ID từ bản đã xuất).
+            self.reprocess_all(cx);
             cx.notify();
         }
     }
@@ -177,9 +192,8 @@ impl PeaTagApp {
     }
 
     /// Thêm tệp, hoặc thay tệp cùng đường dẫn; trả về vị trí của tệp.
-    fn upsert(&mut self, file: MockFile) -> usize {
-        let path = file.rel_path();
-        match self.files.iter().position(|f| f.rel_path() == path) {
+    fn upsert(&mut self, file: FileEntry) -> usize {
+        match self.files.iter().position(|f| f.path == file.path) {
             Some(ix) => {
                 self.files[ix] = file;
                 ix
@@ -198,67 +212,131 @@ impl PeaTagApp {
         self.reset_scroll();
     }
 
-    /// Giả lập hộp thoại chọn tệp: thêm 2 tệp mẫu.
+    /// Hộp thoại chọn tệp của hệ điều hành. Thư mục thì kéo thả vào cửa sổ.
     fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let mut last = 0;
-        for _ in 0..2 {
-            last = self.upsert(mock::extra_sample(self.samples_added));
-            self.samples_added += 1;
-        }
-        self.reveal(last);
-        self.toast = Some(Toast::success("Đã nạp 2 tệp mẫu"));
-        cx.notify();
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                this.update(cx, |this, cx| this.load_paths(paths, cx)).ok();
+            }
+        })
+        .detach();
     }
 
-    /// Kéo thả tệp thật: chỉ lấy tên tệp, nội dung vẫn là dữ liệu giả lập.
+    /// Kéo thả tệp hoặc thư mục vào cửa sổ.
     fn handle_drop(&mut self, paths: &ExternalPaths, _: &mut Window, cx: &mut Context<Self>) {
-        let mut added: usize = 0;
-        let mut skipped: usize = 0;
+        self.load_paths(paths.paths().to_vec(), cx);
+    }
+
+    /// Nạp các đường dẫn được thả / chọn: quét thư mục, đọc và gắn thẻ ở luồng nền để giao diện không khựng.
+    fn load_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let update = self.mode == Mode::Update;
+        let existing_old = self.old_files.clone();
+        self.busy += 1;
+        self.toast = Some(Toast::info("Đang nạp tệp…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project::load(&paths, update, &existing_old) })
+                .await;
+            this.update(cx, |this, cx| this.finish_load(result, update, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Nhận kết quả nạp từ luồng nền: đưa tệp vào danh sách và báo kết quả.
+    fn finish_load(&mut self, result: LoadResult, update: bool, cx: &mut Context<Self>) {
+        self.busy = self.busy.saturating_sub(1);
+
+        let LoadResult { loaded, old_files, skipped, without_old } = result;
+        let errors = loaded.iter().filter(|item| item.source.content.is_err()).count();
+        let added = loaded.len();
+        let references = old_files.len();
+
+        for old in old_files {
+            self.old_files.retain(|existing| existing.path != old.path);
+            self.old_files.push(old);
+        }
+
         let mut last = None;
-        for path in paths.paths() {
-            let is_html = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"));
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-            match (is_html, name) {
-                (true, Some(name)) => {
-                    let dir = path
-                        .parent()
-                        .and_then(|parent| parent.file_name())
-                        .map(|dir| dir.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    last = Some(self.upsert(mock::from_dropped(name, dir)));
-                    added += 1;
-                }
-                _ => skipped += 1,
-            }
+        for item in loaded {
+            last = Some(self.upsert(FileEntry::from_loaded(item)));
         }
         if let Some(ix) = last {
             self.reveal(ix);
         }
-        self.toast = Some(match (added, skipped) {
-            (0, _) => Toast::info("peaTag chỉ nhận tệp .html hoặc .htm. Hãy kéo thả lại đúng loại tệp."),
-            (_, 0) => Toast::success(format!("Đã nạp {} tệp HTML", fmt_int(added))),
-            _ => Toast::success(format!(
-                "Đã nạp {} tệp HTML, bỏ qua {} tệp không phải HTML",
-                fmt_int(added),
-                fmt_int(skipped)
-            )),
-        });
+
+        self.toast = Some(load_toast(added, errors, skipped, references, without_old));
+
+        // Có thêm bản đã xuất làm tham chiếu, hoặc chế độ đã đổi trong lúc nạp: gắn thẻ lại cho khớp.
+        if references > 0 || update != (self.mode == Mode::Update) {
+            self.reprocess_all(cx);
+        }
         cx.notify();
     }
 
-    fn load_samples(&mut self, cx: &mut Context<Self>) {
-        self.files = mock::sample_files();
-        self.reveal(0);
-        self.toast = Some(Toast::success(format!("Đã nạp {} tệp mẫu", self.files.len())));
+    /// Gắn thẻ lại mọi tệp đã nạp ở luồng nền (khi đổi chế độ, hoặc có thêm bản đã xuất).
+    fn reprocess_all(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<(PathBuf, String)> =
+            self.files.iter().filter_map(FileEntry::reprocess_input).collect();
+        if items.is_empty() {
+            return;
+        }
+        let update = self.mode == Mode::Update;
+        let pool = self.old_files.clone();
+        self.epoch += 1;
+        let epoch = self.epoch;
+        self.busy += 1;
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { project::reprocess_all(items, update, &pool) })
+                .await;
+            this.update(cx, |this, cx| this.finish_reprocess(result, epoch, update, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn finish_reprocess(
+        &mut self,
+        result: Reprocessed,
+        epoch: u64,
+        update: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.busy = self.busy.saturating_sub(1);
+        if epoch != self.epoch {
+            return; // đã có lượt gắn thẻ mới hơn, bỏ kết quả này
+        }
+
+        let Reprocessed { files, without_old } = result;
+        for (path, processed) in files {
+            if let Some(file) = self.files.iter_mut().find(|f| f.path == path) {
+                file.apply(processed);
+            }
+        }
+        if update && without_old > 0 {
+            self.toast = Some(Toast::info(format!(
+                "{} tệp chưa có bản đã xuất (_en) để kế thừa ID, được gắn thẻ như tệp mới",
+                fmt_int(without_old)
+            )));
+        }
         cx.notify();
     }
 
     fn clear_files(&mut self, cx: &mut Context<Self>) {
         let count = self.files.len();
         self.files.clear();
+        self.old_files.clear();
+        self.epoch += 1; // bỏ kết quả gắn thẻ lại đang chạy dở (nếu có)
         self.selected = None;
         self.reset_scroll();
         self.toast = Some(Toast::info(format!("Đã gỡ {} tệp khỏi danh sách", fmt_int(count))));
@@ -291,7 +369,7 @@ impl PeaTagApp {
             }
         } else {
             self.export_langs.push(lang);
-            // Giữ thứ tự cố định VI, EN, CN.
+            // Giữ thứ tự cố định EN, VI, ZH, JA.
             let chosen = self.export_langs.clone();
             self.export_langs = Lang::ALL.into_iter().filter(|l| chosen.contains(l)).collect();
             if !self.export_langs.contains(&self.preview_lang) {
@@ -307,31 +385,18 @@ impl PeaTagApp {
         valid * self.export_langs.len()
     }
 
-    /// Giả lập thao tác xuất: đánh dấu các tệp hợp lệ là đã xuất.
+    /// Xuất hàng loạt được nối ở Lượt 4 cùng bước dịch. Lượt này chưa ghi tệp nào và không đổi
+    /// trạng thái tệp (không đánh dấu "Đã xuất" khi chưa thật sự xuất).
     fn export(&mut self, cx: &mut Context<Self>) {
-        let count = self.export_count();
-        if count == 0 {
+        if self.export_count() == 0 {
             return;
         }
-        for file in self.files.iter_mut().filter(|f| f.status != FileStatus::Error) {
-            file.status = FileStatus::Done;
-            file.updated = "Vừa xong".into();
-        }
-        let langs = self.export_langs.iter().map(|l| l.code()).collect::<Vec<_>>().join(", ");
-        let verb = match self.mode {
-            Mode::Create => "Đã xuất",
-            Mode::Update => "Đã cập nhật",
-        };
-        let missing = self.translation_stats().missing;
-        let note = if missing > 0 {
-            format!(", {} đoạn chưa dịch giữ nguyên tiếng Anh", fmt_int(missing))
+        let message = if self.busy > 0 {
+            "Đang xử lý tệp, hãy thử lại sau giây lát."
         } else {
-            String::new()
+            "Chưa ghi tệp nào: bước dịch và xuất tệp sẽ được nối ở các lượt kế tiếp."
         };
-        self.toast = Some(Toast::success(format!(
-            "{verb} {} tệp ({langs}){note}",
-            fmt_int(count)
-        )));
+        self.toast = Some(Toast::info(message));
         cx.notify();
     }
 
@@ -393,6 +458,44 @@ impl PeaTagApp {
                 )),
             )
     }
+}
+
+/// Thông báo sau khi nạp tệp.
+fn load_toast(
+    added: usize,
+    errors: usize,
+    skipped: usize,
+    references: usize,
+    without_old: usize,
+) -> Toast {
+    if added == 0 && references == 0 {
+        return Toast::info("peaTag chỉ nhận tệp .html hoặc .htm. Hãy kéo thả lại đúng loại tệp.");
+    }
+
+    let mut message = if added > 0 {
+        format!("Đã nạp {} tệp HTML", fmt_int(added))
+    } else {
+        format!(
+            "Đã nhận {} bản đã xuất làm tham chiếu. Hãy thả bản mới của tệp để cập nhật",
+            fmt_int(references)
+        )
+    };
+    if added > 0 && references > 0 {
+        message.push_str(&format!(", nhận {} bản đã xuất làm tham chiếu", fmt_int(references)));
+    }
+    if errors > 0 {
+        message.push_str(&format!(", {} tệp không đọc được", fmt_int(errors)));
+    }
+    if skipped > 0 {
+        message.push_str(&format!(", bỏ qua {} tệp không phải HTML", fmt_int(skipped)));
+    }
+    if without_old > 0 {
+        message.push_str(&format!(
+            ". {} tệp chưa có bản đã xuất (_en) nên được gắn thẻ như tệp mới",
+            fmt_int(without_old)
+        ));
+    }
+    Toast::success(message)
 }
 
 impl Render for PeaTagApp {
