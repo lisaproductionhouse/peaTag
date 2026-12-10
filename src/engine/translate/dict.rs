@@ -60,12 +60,14 @@ fn resolve_dict_path(is_debug_build: bool, cwd_file_exists: bool, exe_relative: 
 /// ngôn ngữ) — đáp ứng "tối ưu, thời gian xử lý nhanh". Serialize/deserialize
 /// thẳng kiểu HashMap<String, HashMap<String,String>> (không qua struct
 /// riêng có derive) để JSON trên đĩa đúng y hệt shape mong đợi:
-/// { "Liên hệ": { "en": "Contact", "zh-CN": "联系我们" }, ... }
+/// { "Liên hệ": { "en": "Contact", "zh": "联系我们" }, ... }
 ///
 /// LƯU Ý: key cấp 1 (text gốc) PHẢI đã là chữ thường — xem
 /// translate/mod.rs::translate_html_for_lang, nơi tra/lưu dict đều chuẩn hoá
 /// lowercase trước khi gọi get()/insert() ở đây; struct này chỉ lưu trữ
 /// thuần tuý, không tự lowercase hộ.
+// `Clone`: để chụp ảnh từ điển (Translator::snapshot) cho việc xuất tệp ở luồng nền.
+#[derive(Clone)]
 pub struct LocalDict {
     entries: HashMap<String, HashMap<String, String>>,
 }

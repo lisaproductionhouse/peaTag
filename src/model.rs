@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::SharedString;
 
+use crate::engine::export::ExportJob;
 use crate::engine::lang::Language;
 use crate::engine::naming;
 use crate::engine::project::{Loaded, Processed, Source};
@@ -77,8 +78,6 @@ impl Lang {
     }
 }
 
-// `Done` được gán khi xuất tệp xong (nối ở Lượt 4).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
     Pending,
@@ -258,7 +257,7 @@ fn intern_tag(name: &str) -> &'static str {
 }
 
 /// Một tệp HTML đã nạp.
-// `tagged_html` và `old_path` được bước dịch và bước xuất dùng ở các lượt kế tiếp.
+// `old_path` được bước xem trước từng dòng (Lượt 4B) dùng.
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct FileEntry {
@@ -337,6 +336,22 @@ impl FileEntry {
                 }
             }
         }
+    }
+
+    /// Dữ liệu để xuất tệp; `None` nếu tệp lỗi hoặc chưa gắn thẻ.
+    pub fn export_job(&self) -> Option<ExportJob> {
+        if self.status == FileStatus::Error {
+            return None;
+        }
+        self.tagged_html
+            .as_ref()
+            .map(|html| ExportJob { source: self.path.clone(), tagged_html: html.clone() })
+    }
+
+    /// Đánh dấu đã xuất xong.
+    pub fn mark_exported(&mut self) {
+        self.status = FileStatus::Done;
+        self.updated = "Vừa xong".into();
     }
 
     /// (đường dẫn, nội dung gốc) để gắn thẻ lại; `None` nếu tệp không đọc được.
@@ -564,9 +579,24 @@ mod tests {
         entry.queue_api_misses(&mut translator, &[Lang::En, Lang::Vi]);
         assert_eq!(translator.queued_misses(), &[("model world".to_string(), "vi".to_string())]);
 
-        // Thêm ZH: cả hai đoạn đều chưa có bản dịch tiếng Trung (mã gửi API là zh-CN).
+        // Thêm ZH: cả hai đoạn đều chưa có bản dịch tiếng Trung (khoá nội bộ của tiếng Trung là zh).
         entry.queue_api_misses(&mut translator, &[Lang::Zh]);
         assert_eq!(translator.queued_misses().len(), 3);
-        assert!(translator.queued_misses().contains(&("model hello".to_string(), "zh-CN".to_string())));
+        assert!(translator.queued_misses().contains(&("model hello".to_string(), "zh".to_string())));
+    }
+
+    #[test]
+    fn export_job_carries_the_tagged_html_and_skips_error_files() {
+        let mut entry = FileEntry::from_loaded(loaded_from("/site/index.html", "/site", true, HTML));
+        let job = entry.export_job().expect("có dữ liệu xuất");
+        assert_eq!(job.source, PathBuf::from("/site/index.html"));
+        assert!(job.tagged_html.contains("data-builder-id"));
+
+        entry.mark_exported();
+        assert_eq!(entry.status, FileStatus::Done);
+        assert_eq!(entry.updated.to_string(), "Vừa xong");
+
+        entry.status = FileStatus::Error;
+        assert!(entry.export_job().is_none());
     }
 }

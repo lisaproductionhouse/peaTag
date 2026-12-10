@@ -4,7 +4,8 @@
 
 **Lượt 2/5 – lõi HTML/ID:** nạp tệp thật, gắn `data-builder-id` / `data-editable`, kế thừa ID ở chế độ Cập nhật.
 **Lượt 3/5 – dịch:** từ điển `local_dict.json`, API dịch chạy nền, 4 chỉ số thống kê.
-Xem trước từng dòng, diff từng từ và xuất tệp ở Lượt 4.
+**Lượt 4A – xuất tệp:** ghi `{tên}_{ngôn ngữ}.html` hàng loạt, không ghi đè.
+Xem trước từng dòng HTML thật và diff từng từ ở Lượt 4B.
 
 ## Chạy thử
 
@@ -40,6 +41,7 @@ src/
     naming.rs        quy tắc tên tệp xuất `{tên}_{ngôn ngữ}.html`
     lang.rs          ngôn ngữ xử lý (EN / VI / ZH / JA)
     translate/       từ điển local_dict.json, API dịch nền (MyMemory), thống kê — chuyển từ bản egui
+    export.rs        dịch HTML đã gắn thẻ rồi ghi tệp xuất hàng loạt
 ```
 
 ## Chế độ Cập nhật
@@ -53,13 +55,22 @@ Chỉ dùng bản **tiếng Anh** để kế thừa ID vì so khớp dựa vào 
 
 ## Dịch
 
-- **Tra từ điển trước:** `local_dict.json` (khoá là văn bản gốc tiếng Anh viết thường, giá trị theo mã `vi` / `zh-CN` / `ja`; riêng tiếng Trung đọc thêm khoá `zh`). Khi chạy `cargo run` bản debug, file được đọc ở thư mục dự án; bản release đọc cạnh file `.exe`.
+- **Tra từ điển trước:** `local_dict.json` (khoá là văn bản gốc tiếng Anh viết thường, giá trị theo mã `vi` / `zh` / `ja`; tiếng Trung chỉ dùng khoá `zh`). Khi chạy `cargo run` bản debug, file được đọc ở thư mục dự án; bản release đọc cạnh file `.exe`.
 - **API dịch online mặc định TẮT** khi mới khởi động. Bật công tắc ở chân trang thì các đoạn chưa dịch (của ngôn ngữ xuất đã chọn) được gửi đi dịch ở luồng nền, giao diện không đơ; bản dịch về tới đâu hiện tới đó. Đoạn ngắn (1–12 từ) được lưu tiếp vào `local_dict.json`.
 - **Không gửi đi dịch:** số điện thoại, email, Lorem Ipsum (tính vào "Bỏ qua"). Thông báo lỗi do API trả về không bị lưu nhầm thành bản dịch.
 - **Tắt công tắc API** thì các bản dịch online đã lấy được tính lại là "Chưa dịch" (giữ văn bản gốc), đúng quy ước của bảng thống kê.
 - Dịch cả thuộc tính `placeholder`, `alt`, `title`, `content`, `value`.
+- Gửi MyMemory thì tiếng Trung vẫn dùng mã `zh-CN` (chỉ đổi ở lúc gọi API, khoá trong từ điển vẫn là `zh`).
 - Nút xuất bị chặn khi API còn đang dịch dở, để không ra tệp lẫn tiếng Anh.
+
+## Xuất tệp
+
+- Mỗi tệp hợp lệ × mỗi ngôn ngữ đã chọn thành một tệp `{tên}_{ngôn ngữ}.html` nằm **cạnh tệp nguồn** (vd `index_vi.html`).
+- Trùng tên thì tự thêm `_v2`, `_v3`... — **không bao giờ ghi đè**. Tệp nguồn đã mang hậu tố (vd `index_en.html`) được bóc hậu tố cũ trước, không ra `index_en_en.html`.
+- Công tắc "Hậu tố ngôn ngữ" quyết định có nối `_vi`... vào `data-builder-id` hay không.
+- Chạy ở luồng nền. Xuất xong, tệp chuyển sang "Xong"; lỗi ghi tệp được báo trong thông báo và tệp đó vẫn ở trạng thái "Chờ".
+- Khi API tắt, bản dịch online lấy trong phiên **không** được ghi vào tệp xuất (khớp bảng thống kê: tắt = "Chưa dịch").
 
 ## Còn lại
 
-- **Xem trước từng dòng, diff từng từ, xuất tệp hàng loạt:** Lượt 4. Nút xuất hiện chưa ghi tệp nào.
+- **Lượt 4B – xem trước từng dòng HTML thật, diff từng từ:** khung "Mã HTML" hiện vẫn là danh sách đoạn (có `data-builder-id`) như thiết kế ban đầu.

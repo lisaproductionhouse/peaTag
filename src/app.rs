@@ -14,6 +14,7 @@ use gpui::{
     SharedString, Subscription, Window,
 };
 
+use crate::engine::export::{self, ExportReport, ExportSettings};
 use crate::engine::project::{self, LoadResult, OldFile, Reprocessed};
 use crate::engine::translate::Translator;
 use crate::model::{Change, FileEntry, FileStatus, Lang, TrStatus};
@@ -466,18 +467,80 @@ impl PeaTagApp {
         valid * self.export_langs.len()
     }
 
-    /// Xuất hàng loạt được nối ở Lượt 4 cùng bước dịch. Lượt này chưa ghi tệp nào và không đổi
-    /// trạng thái tệp (không đánh dấu "Đã xuất" khi chưa thật sự xuất).
+    /// Xuất hàng loạt: với mỗi tệp hợp lệ × ngôn ngữ đã chọn, ghi `{tên}_{ngôn ngữ}.html` cạnh tệp
+    /// nguồn (xem `engine::export`), không bao giờ ghi đè. Dịch HTML và ghi đĩa chạy ở luồng nền để
+    /// giao diện không đơ.
     fn export(&mut self, cx: &mut Context<Self>) {
         if self.export_count() == 0 {
             return;
         }
-        let message = if self.busy > 0 {
-            "Đang xử lý tệp, hãy thử lại sau giây lát."
-        } else {
-            "Chưa ghi tệp nào: bước dịch và xuất tệp sẽ được nối ở các lượt kế tiếp."
+        if self.busy > 0 {
+            self.toast = Some(Toast::info("Đang xử lý tệp, hãy thử lại sau giây lát."));
+            cx.notify();
+            return;
+        }
+        // Như bản egui: chặn xuất khi API còn đang dịch dở, tránh ra tệp lẫn tiếng Anh một cách âm thầm.
+        if self.options.online_api && self.translator.has_pending_translations() {
+            self.toast = Some(Toast::info(
+                "Còn bản dịch đang chờ API trả kết quả — đợi vài giây rồi bấm xuất lại.",
+            ));
+            cx.notify();
+            return;
+        }
+
+        let jobs: Vec<_> = self.files.iter().filter_map(FileEntry::export_job).collect();
+        let settings = ExportSettings {
+            langs: self.export_langs.iter().map(|lang| lang.engine()).collect(),
+            use_api: self.options.online_api,
+            id_suffix: self.options.lang_suffix,
         };
-        self.toast = Some(Toast::info(message));
+        let snapshot = self.translator.snapshot();
+        let update = self.mode == Mode::Update;
+
+        self.busy += 1;
+        self.toast = Some(Toast::info("Đang xuất tệp…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { export::export_all(jobs, &settings, &snapshot) })
+                .await;
+            this.update(cx, |this, cx| this.finish_export(report, update, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Nhận kết quả xuất từ luồng nền: đánh dấu các tệp đã xuất xong và báo kết quả.
+    fn finish_export(&mut self, report: ExportReport, update: bool, cx: &mut Context<Self>) {
+        self.busy = self.busy.saturating_sub(1);
+
+        for file in &mut self.files {
+            if report.completed.contains(&file.path) {
+                file.mark_exported();
+            }
+        }
+
+        let saved = report.saved_paths.len();
+        self.toast = Some(if saved == 0 {
+            Toast::info(format!("Không ghi được tệp nào. {}", report.error_summary()))
+        } else if report.errors.is_empty() {
+            let verb = if update { "Đã cập nhật" } else { "Đã xuất" };
+            let langs = self.export_langs.iter().map(|l| l.code()).collect::<Vec<_>>().join(", ");
+            let note = if report.untranslated > 0 {
+                format!(", {} đoạn chưa dịch giữ nguyên tiếng Anh", fmt_int(report.untranslated))
+            } else {
+                String::new()
+            };
+            Toast::success(format!("{verb} {} tệp ({langs}){note}", fmt_int(saved)))
+        } else {
+            Toast::info(format!(
+                "Đã ghi {} tệp, {} lỗi: {}",
+                fmt_int(saved),
+                fmt_int(report.errors.len()),
+                report.error_summary()
+            ))
+        });
         cx.notify();
     }
 

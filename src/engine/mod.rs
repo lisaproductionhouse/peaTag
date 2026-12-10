@@ -6,14 +6,15 @@
 //! - `project`: quét thư mục, đọc tệp, khớp tệp mới với bản đã xuất, chạy pipeline gắn thẻ.
 //! - `translate`: từ điển `local_dict.json`, API dịch chạy nền, thống kê dịch.
 //! - `naming`: quy tắc đặt tên tệp xuất (`index_vi.html`).
+//! - `export`: dịch HTML đã gắn thẻ rồi ghi tệp xuất hàng loạt, không bao giờ ghi đè.
 //! - `lang`: ngôn ngữ xử lý (EN / VI / ZH / JA).
 
-// Một phần `lang` (label, id_suffix) và `translate` (dịch cả tài liệu HTML) được dùng từ bước xuất tệp.
-#[allow(dead_code)]
+pub mod export;
 pub mod lang;
 pub mod naming;
 pub mod project;
-// `append_id_suffix` được dùng từ bước xuất tệp; tagger giữ nguyên văn bản cũ nên không gắn cờ riêng từng hàm.
+// `tagger` và `translate` giữ nguyên văn bản cũ (kể cả một số hàm chỉ dùng trong test hoặc chưa
+// dùng hết), nên không gắn cờ bỏ qua cảnh báo dead_code riêng từng hàm.
 #[allow(dead_code)]
 pub mod tagger;
 #[allow(dead_code)]
