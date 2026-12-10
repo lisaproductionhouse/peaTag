@@ -2,7 +2,7 @@
 name = "peatag"
 version = "0.1.0"
 edition = "2021"
-description = "peaTag – giao diện desktop GPUI ghép lõi xử lý HTML thật (lượt 2: nạp tệp, gắn thẻ, kế thừa ID)"
+description = "peaTag – giao diện desktop GPUI ghép lõi xử lý HTML thật (nạp tệp, gắn thẻ, kế thừa ID, dịch)"
 publish = false
 
 [dependencies]
@@ -20,3 +20,10 @@ scraper = { version = "0.27", features = ["deterministic"] }
 html5ever = "0.39"
 ego-tree = "0.11"
 regex = "1"
+
+# --- Dịch (chuyển từ bản egui) ---
+# serde_json: đọc/ghi local_dict.json và đọc phản hồi JSON của API dịch.
+serde_json = "1"
+# ureq: HTTP client BLOCKING (không cần async runtime) — được gọi trên thread nền riêng nên không
+# làm đơ giao diện. rustls + gzip bật sẵn mặc định nên HTTPS chạy được ngay.
+ureq = "3"

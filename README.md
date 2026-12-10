@@ -3,7 +3,8 @@
 Đang ghép dần lõi xử lý thật của bản egui cũ vào giao diện GPUI (giữ nguyên thiết kế giao diện).
 
 **Lượt 2/5 – lõi HTML/ID:** nạp tệp thật, gắn `data-builder-id` / `data-editable`, kế thừa ID ở chế độ Cập nhật.
-Dịch (từ điển + API nền) ở Lượt 3; xem trước từng dòng, diff từng từ và xuất tệp ở Lượt 4.
+**Lượt 3/5 – dịch:** từ điển `local_dict.json`, API dịch chạy nền, 4 chỉ số thống kê.
+Xem trước từng dòng, diff từng từ và xuất tệp ở Lượt 4.
 
 ## Chạy thử
 
@@ -37,6 +38,8 @@ src/
     units.rs         "đơn vị dịch" của tài liệu đã gắn thẻ; phân loại thêm / sửa / xoá
     project.rs       quét thư mục, đọc tệp, khớp tệp mới với bản đã xuất, pipeline gắn thẻ
     naming.rs        quy tắc tên tệp xuất `{tên}_{ngôn ngữ}.html`
+    lang.rs          ngôn ngữ xử lý (EN / VI / ZH / JA)
+    translate/       từ điển local_dict.json, API dịch nền (MyMemory), thống kê — chuyển từ bản egui
 ```
 
 ## Chế độ Cập nhật
@@ -48,7 +51,15 @@ Giao diện chỉ có một vùng nạp, nên bản đã xuất được nhận 
 
 Chỉ dùng bản **tiếng Anh** để kế thừa ID vì so khớp dựa vào nội dung gốc.
 
+## Dịch
+
+- **Tra từ điển trước:** `local_dict.json` (khoá là văn bản gốc tiếng Anh viết thường, giá trị theo mã `vi` / `zh-CN` / `ja`; riêng tiếng Trung đọc thêm khoá `zh`). Khi chạy `cargo run` bản debug, file được đọc ở thư mục dự án; bản release đọc cạnh file `.exe`.
+- **API dịch online mặc định TẮT** khi mới khởi động. Bật công tắc ở chân trang thì các đoạn chưa dịch (của ngôn ngữ xuất đã chọn) được gửi đi dịch ở luồng nền, giao diện không đơ; bản dịch về tới đâu hiện tới đó. Đoạn ngắn (1–12 từ) được lưu tiếp vào `local_dict.json`.
+- **Không gửi đi dịch:** số điện thoại, email, Lorem Ipsum (tính vào "Bỏ qua"). Thông báo lỗi do API trả về không bị lưu nhầm thành bản dịch.
+- **Tắt công tắc API** thì các bản dịch online đã lấy được tính lại là "Chưa dịch" (giữ văn bản gốc), đúng quy ước của bảng thống kê.
+- Dịch cả thuộc tính `placeholder`, `alt`, `title`, `content`, `value`.
+- Nút xuất bị chặn khi API còn đang dịch dở, để không ra tệp lẫn tiếng Anh.
+
 ## Còn lại
 
-- **Dịch** (từ điển `local_dict.json`, API dịch nền, 4 chỉ số thống kê): Lượt 3. Hiện các đoạn VI / ZH / JA đều là "Chưa dịch".
 - **Xem trước từng dòng, diff từng từ, xuất tệp hàng loạt:** Lượt 4. Nút xuất hiện chưa ghi tệp nào.

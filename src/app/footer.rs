@@ -54,8 +54,7 @@ impl PeaTagApp {
             .child(
                 toggle("opt-online-api", "API dịch online", self.options.online_api, &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
-                        this.options.online_api = !this.options.online_api;
-                        cx.notify();
+                        this.set_online_api(!this.options.online_api, cx);
                     },
                 )),
             )
@@ -107,6 +106,9 @@ impl PeaTagApp {
             Some("Chọn ít nhất một ngôn ngữ xuất")
         } else if output == 0 {
             Some("Sửa các tệp lỗi trước khi xuất")
+        } else if self.options.online_api && self.translator.has_pending_translations() {
+            // Như bản egui: chặn xuất khi API còn đang dịch dở, tránh ra tệp lẫn tiếng Anh.
+            Some("Đang chờ API dịch online trả kết quả")
         } else {
             None
         };

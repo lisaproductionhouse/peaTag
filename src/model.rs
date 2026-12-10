@@ -11,9 +11,14 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::SharedString;
 
+use crate::engine::lang::Language;
 use crate::engine::naming;
 use crate::engine::project::{Loaded, Processed, Source};
+use crate::engine::translate::{Resolved, Translator};
 use crate::engine::units::{collapse_ws, Analyzed, UnitChange};
+
+/// Ngôn ngữ đích của `Segment::targets`, theo đúng thứ tự mảng (VI, ZH, JA).
+const TARGET_LANGS: [Language; 3] = [Language::Vi, Language::Zh, Language::Ja];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -58,6 +63,16 @@ impl Lang {
             Lang::Vi => "vi",
             Lang::Zh => "zh",
             Lang::Ja => "ja",
+        }
+    }
+
+    /// Ngôn ngữ tương ứng của lõi xử lý.
+    pub fn engine(self) -> Language {
+        match self {
+            Lang::En => Language::En,
+            Lang::Vi => Language::Vi,
+            Lang::Zh => Language::Zh,
+            Lang::Ja => Language::Ja,
         }
     }
 }
@@ -131,6 +146,8 @@ pub struct Segment {
     /// (vd `page_input_1@placeholder`).
     pub key: SharedString,
     source: SharedString,
+    /// Nguyên văn đoạn (giữ cả khoảng trắng): khoá để tra từ điển và gửi API dịch.
+    raw: String,
     /// Bản dịch VI, ZH, JA.
     targets: [Tr; 3],
     /// Nội dung ở lần xuất trước (EN, VI, ZH, JA) nếu đoạn đã bị sửa.
@@ -178,6 +195,23 @@ impl Segment {
         }
     }
 
+    /// Tra từ điển và cache phiên cho các ngôn ngữ đích còn chưa có bản dịch. Đoạn đã khớp từ điển
+    /// hoặc đã bỏ qua thì giữ nguyên (kết quả đó không đổi); đoạn chờ API dịch tra lại mỗi lần.
+    /// Không gọi mạng.
+    fn resolve_missing(&mut self, translator: &Translator) {
+        for (slot, language) in TARGET_LANGS.into_iter().enumerate() {
+            if !matches!(self.targets[slot], Tr::Missing) {
+                continue;
+            }
+            self.targets[slot] = match translator.resolve(&self.raw, language) {
+                Resolved::Dict(text) => Tr::Dict(collapse_ws(&text).into()),
+                Resolved::Online(text) => Tr::Online(collapse_ws(&text).into()),
+                Resolved::Skip => Tr::Skip,
+                Resolved::Missing | Resolved::Empty => Tr::Missing,
+            };
+        }
+    }
+
     /// Dựng đoạn từ một đơn vị dịch của lõi xử lý. Bản dịch VI / ZH / JA chưa có (`Tr::Missing`)
     /// cho tới khi bước dịch điền vào.
     fn from_analyzed(analyzed: &Analyzed) -> Self {
@@ -199,6 +233,7 @@ impl Segment {
             tag: intern_tag(&unit.tag),
             key,
             source: collapse_ws(&unit.text).into(),
+            raw: unit.text.clone(),
             targets: [Tr::Missing, Tr::Missing, Tr::Missing],
             prev,
             change,
@@ -283,6 +318,25 @@ impl FileEntry {
         self.segments = processed.units.iter().map(Segment::from_analyzed).collect();
         self.tagged_html = Some(processed.tagged_html);
         self.old_path = processed.old_path;
+    }
+
+    /// Tra từ điển cho các đoạn còn chưa có bản dịch (xem `Segment::resolve_missing`).
+    pub fn resolve_translations(&mut self, translator: &Translator) {
+        for segment in self.segments.iter_mut().filter(|s| s.change != Change::Removed) {
+            segment.resolve_missing(translator);
+        }
+    }
+
+    /// Ghi nhận các đoạn còn chưa có bản dịch (không tính đoạn bỏ qua) của `langs` để gửi API dịch
+    /// nền ở lần `spawn_pending_batch` kế tiếp. Ngôn ngữ nguồn không cần dịch.
+    pub fn queue_api_misses(&self, translator: &mut Translator, langs: &[Lang]) {
+        for segment in self.segments.iter().filter(|s| s.change != Change::Removed) {
+            for &lang in langs.iter().filter(|lang| **lang != Lang::SOURCE) {
+                if matches!(segment.targets[lang.index() - 1], Tr::Missing) {
+                    translator.queue_miss(&segment.raw, lang.engine());
+                }
+            }
+        }
     }
 
     /// (đường dẫn, nội dung gốc) để gắn thẻ lại; `None` nếu tệp không đọc được.
@@ -453,5 +507,66 @@ mod tests {
         let entry = FileEntry::from_loaded(loaded);
         // "Gamma" thay thế "Beta" cùng vị trí -> kế thừa ID và được tính là một đoạn đã sửa.
         assert_eq!(entry.change_counts(), (0, 1, 0));
+    }
+
+    #[test]
+    fn resolve_translations_fills_hits_and_the_api_switch_gates_online_ones() {
+        let html = "<html><body><p>model hello</p><p>model world</p><p>model unknown phrase</p></body></html>";
+        let mut entry = FileEntry::from_loaded(loaded_from("/site/index.html", "/site", true, html));
+        assert_eq!(entry.segments.len(), 3);
+
+        let mut translator = Translator::new();
+        translator.learn_dict_entry("model hello", "vi", "xin chao");
+        translator.learn_session_entry("model world", "vi", "the gioi");
+        entry.resolve_translations(&translator);
+
+        let hello = &entry.segments[0];
+        let (text, status) = hello.output(Lang::Vi, false);
+        assert_eq!((text.to_string(), status), ("xin chao".to_string(), TrStatus::Dict));
+        // Ngôn ngữ chưa có trong từ điển vẫn là "chưa dịch".
+        assert_eq!(hello.output(Lang::Zh, true).1, TrStatus::Missing);
+
+        // Bản dịch online chỉ được dùng khi bật API; tắt thì tính là chưa dịch, giữ văn bản gốc.
+        let world = &entry.segments[1];
+        let (online_text, online_status) = world.output(Lang::Vi, true);
+        assert_eq!((online_text.to_string(), online_status), ("the gioi".to_string(), TrStatus::Online));
+        let (off_text, off_status) = world.output(Lang::Vi, false);
+        assert_eq!((off_text.to_string(), off_status), ("model world".to_string(), TrStatus::Missing));
+
+        assert_eq!(entry.segments[2].output(Lang::Vi, true).1, TrStatus::Missing);
+    }
+
+    #[test]
+    fn resolve_translations_picks_up_translations_that_arrive_later() {
+        let html = "<html><body><p>model later phrase</p></body></html>";
+        let mut entry = FileEntry::from_loaded(loaded_from("/site/index.html", "/site", true, html));
+        let mut translator = Translator::new();
+
+        entry.resolve_translations(&translator);
+        assert_eq!(entry.segments[0].output(Lang::Ja, true).1, TrStatus::Missing);
+
+        // API dịch xong: bản dịch vào cache phiên, lần tra kế tiếp áp vào đoạn.
+        translator.learn_session_entry("model later phrase", "ja", "あとで");
+        entry.resolve_translations(&translator);
+        let (text, status) = entry.segments[0].output(Lang::Ja, true);
+        assert_eq!((text.to_string(), status), ("あとで".to_string(), TrStatus::Online));
+    }
+
+    #[test]
+    fn queue_api_misses_only_queues_unresolved_segments_of_the_chosen_target_languages() {
+        let html = "<html><body><p>model hello</p><p>model world</p></body></html>";
+        let mut entry = FileEntry::from_loaded(loaded_from("/site/index.html", "/site", true, html));
+        let mut translator = Translator::new();
+        translator.learn_dict_entry("model hello", "vi", "xin chao");
+        entry.resolve_translations(&translator);
+
+        // EN là ngôn ngữ nguồn (bỏ qua); "model hello" đã có bản VI nên chỉ còn "model world" chờ API.
+        entry.queue_api_misses(&mut translator, &[Lang::En, Lang::Vi]);
+        assert_eq!(translator.queued_misses(), &[("model world".to_string(), "vi".to_string())]);
+
+        // Thêm ZH: cả hai đoạn đều chưa có bản dịch tiếng Trung (mã gửi API là zh-CN).
+        entry.queue_api_misses(&mut translator, &[Lang::Zh]);
+        assert_eq!(translator.queued_misses().len(), 3);
+        assert!(translator.queued_misses().contains(&("model hello".to_string(), "zh-CN".to_string())));
     }
 }

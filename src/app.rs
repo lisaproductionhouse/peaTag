@@ -7,6 +7,7 @@ mod sidebar;
 mod workspace;
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     div, prelude::*, px, ClickEvent, Context, ExternalPaths, PathPromptOptions, ScrollHandle,
@@ -14,6 +15,7 @@ use gpui::{
 };
 
 use crate::engine::project::{self, LoadResult, OldFile, Reprocessed};
+use crate::engine::translate::Translator;
 use crate::model::{Change, FileEntry, FileStatus, Lang, TrStatus};
 use crate::theme::{ActiveTheme, Theme, ThemeMode, ThemePref};
 use crate::ui::components::{fmt_int, icon, icon_button};
@@ -105,6 +107,10 @@ pub struct PeaTagApp {
     theme_pref: ThemePref,
     /// Bản đã xuất nhận ra khi thả tệp ở chế độ Cập nhật: làm tham chiếu kế thừa ID, không hiện trong danh sách.
     old_files: Vec<OldFile>,
+    /// Từ điển `local_dict.json`, cache phiên và API dịch online chạy nền.
+    translator: Translator,
+    /// Đang có vòng hút kết quả dịch nền chạy (xem `start_translation_pump`).
+    pump_running: bool,
     /// Số tác vụ nạp / gắn thẻ đang chạy nền.
     busy: usize,
     /// Tăng mỗi lần gắn thẻ lại toàn bộ, để bỏ kết quả của lượt đã lỗi thời.
@@ -124,6 +130,10 @@ impl PeaTagApp {
             }
         });
 
+        let mut translator = Translator::new();
+        // Từ điển có lỗi cú pháp JSON thì báo ngay lúc khởi động (như bản egui).
+        let startup_toast = translator.dict_load_warning.take().map(Toast::info);
+
         Self {
             mode: Mode::Create,
             files: Vec::new(),
@@ -138,9 +148,11 @@ impl PeaTagApp {
             options: ExportOptions { online_api: false, lang_suffix: true },
             theme_pref: ThemePref::System,
             old_files: Vec::new(),
+            translator,
+            pump_running: false,
             busy: 0,
             epoch: 0,
-            toast: None,
+            toast: startup_toast,
             scroll_left: ScrollHandle::new(),
             scroll_right: ScrollHandle::new(),
             _appearance: appearance,
@@ -170,6 +182,71 @@ impl PeaTagApp {
             self.reprocess_all(cx);
             cx.notify();
         }
+    }
+
+    /// Bật / tắt API dịch online. Bật thì gửi các đoạn chưa dịch đi dịch nền; tắt thì các bản dịch
+    /// online (nếu có) được tính là "Chưa dịch" ngay (xem `Segment::output`).
+    fn set_online_api(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.options.online_api = on;
+        if on {
+            self.refresh_translations(cx);
+        }
+        cx.notify();
+    }
+
+    /// Tra từ điển / cache phiên cho các đoạn còn chưa có bản dịch. Nếu đang bật API thì gửi phần
+    /// còn thiếu (của các ngôn ngữ xuất đã chọn) đi dịch nền và bật vòng hút kết quả.
+    fn refresh_translations(&mut self, cx: &mut Context<Self>) {
+        for file in &mut self.files {
+            file.resolve_translations(&self.translator);
+        }
+        if self.options.online_api {
+            for file in &self.files {
+                file.queue_api_misses(&mut self.translator, &self.export_langs);
+            }
+            self.translator.spawn_pending_batch();
+            self.start_translation_pump(cx);
+        }
+        cx.notify();
+    }
+
+    /// Thay cho việc hút kết quả mỗi frame của bản egui: định kỳ nhận bản dịch từ luồng nền cho tới
+    /// khi không còn đoạn nào đang chờ API, rồi tự dừng.
+    fn start_translation_pump(&mut self, cx: &mut Context<Self>) {
+        if self.pump_running || !self.translator.has_pending_translations() {
+            return;
+        }
+        self.pump_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| this.poll_translations(cx))
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Nhận bản dịch nền vừa về, áp vào các đoạn và báo lỗi API (nếu có). Trả về `true` nếu còn
+    /// đoạn đang chờ API (vòng hút phải chạy tiếp).
+    fn poll_translations(&mut self, cx: &mut Context<Self>) -> bool {
+        let changed = self.translator.poll_background();
+        if let Some(error) = self.translator.take_last_api_error() {
+            self.toast = Some(Toast::info(format!("⚠ Dịch online lỗi: {error}")));
+        }
+        if changed {
+            for file in &mut self.files {
+                file.resolve_translations(&self.translator);
+            }
+        }
+        let pending = self.translator.has_pending_translations();
+        self.pump_running = pending;
+        cx.notify();
+        pending
     }
 
     fn set_view(&mut self, view: PaneView, cx: &mut Context<Self>) {
@@ -274,6 +351,7 @@ impl PeaTagApp {
         }
 
         self.toast = Some(load_toast(added, errors, skipped, references, without_old));
+        self.refresh_translations(cx);
 
         // Có thêm bản đã xuất làm tham chiếu, hoặc chế độ đã đổi trong lúc nạp: gắn thẻ lại cho khớp.
         if references > 0 || update != (self.mode == Mode::Update) {
@@ -329,6 +407,7 @@ impl PeaTagApp {
                 fmt_int(without_old)
             )));
         }
+        self.refresh_translations(cx);
         cx.notify();
     }
 
@@ -376,6 +455,8 @@ impl PeaTagApp {
                 self.preview_lang = lang;
             }
         }
+        // Ngôn ngữ vừa thêm có thể còn đoạn chưa dịch: bật API thì gửi đi dịch nền.
+        self.refresh_translations(cx);
         cx.notify();
     }
 
