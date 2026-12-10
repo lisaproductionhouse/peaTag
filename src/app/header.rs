@@ -43,11 +43,11 @@ impl PeaTagApp {
         let (title, hint) = match self.mode {
             Mode::Create => (
                 "Kéo thả tệp .html cần gắn thẻ vào đây",
-                "peaTag tách chuỗi văn bản và gắn thẻ data-builder-id cho từng tệp",
+                "peaTag gắn data-builder-id và data-editable cho từng phần tử của tệp",
             ),
             Mode::Update => (
                 "Kéo thả bản .html mới vào đây",
-                "peaTag so với bản đã xuất và chỉ xử lý phần thay đổi",
+                "peaTag đối chiếu với bản đã xuất cạnh tệp và kế thừa ID cũ",
             ),
         };
 

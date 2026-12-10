@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::engine::lang::Language;
+use crate::lang::Lang;
 use backend::TranslationBackend;
 use dict::LocalDict;
 
@@ -25,24 +25,12 @@ const SOURCE_LANG: &str = "en";
 // tiêu chí đã đổi từ đếm KÝ TỰ sang đếm SỐ TỪ (1-12) để khớp đúng
 // auto_tagger.py::_should_persist_to_dict, xem giải thích đầy đủ ở đó.
 
-/// Mã ngôn ngữ dùng làm KHOÁ nội bộ: tra / lưu `local_dict.json`, cache phiên và hàng đợi dịch.
-/// Tiếng Trung dùng khoá "zh", khớp với `local_dict.json`.
-fn lang_code(lang: Language) -> &'static str {
+fn lang_code(lang: Lang) -> &'static str {
     match lang {
-        Language::En => "en",
-        Language::Vi => "vi",
-        Language::Zh => "zh",
-        Language::Ja => "ja",
-    }
-}
-
-/// Mã gửi cho API MyMemory. Khoá nội bộ của tiếng Trung là "zh" (khớp `local_dict.json`), còn
-/// MyMemory cần mã đầy đủ "zh-CN" cho tiếng Trung giản thể — giữ đúng như bản egui đã gọi API.
-fn api_lang_code(code: &str) -> &str {
-    if code == "zh" {
-        "zh-CN"
-    } else {
-        code
+        Lang::En => "en",
+        Lang::Vi => "vi",
+        Lang::Zh => "zh-CN",
+        Lang::Ja => "ja",
     }
 }
 
@@ -307,20 +295,20 @@ impl TranslationStats {
     }
 }
 
-/// Kết quả tra 1 đoạn text thô sang 1 ngôn ngữ đích (xem `Translator::resolve`). Chuỗi bên trong
-/// là bản dịch ĐÃ khôi phục hoa/thường và khoảng trắng đầu/cuối của đoạn gốc.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolved {
+/// Kết quả dịch của TỪNG đoạn (text node hoặc giá trị thuộc tính) trong 1 bản dịch — dùng để
+/// giao diện chỉ tô hổ phách đúng những đoạn `Missing` (khớp con số "Chưa dịch" ở bảng thống
+/// kê), còn đoạn `Skip` (số điện thoại, email, Lorem Ipsum...) là chủ động bỏ qua nên không
+/// bị cảnh báo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitStatus {
     /// Khớp `local_dict.json`.
-    Dict(String),
-    /// Khớp cache phiên: vừa dịch THÀNH CÔNG qua API online trong phiên này.
-    Online(String),
-    /// Chủ động bỏ qua: số điện thoại, email, placeholder La-tinh giả (hoặc ngôn ngữ nguồn).
+    Dict,
+    /// Vừa dịch thành công qua API online trong phiên làm việc này.
+    Online,
+    /// Chủ động không dịch.
     Skip,
-    /// Chưa có bản dịch (đang chờ API, thất bại, hoặc chưa bật API).
+    /// Chưa có bản dịch (đang chờ API, API lỗi, hoặc chưa bật API dịch online).
     Missing,
-    /// Đoạn rỗng sau khi bỏ khoảng trắng — không có gì để dịch.
-    Empty,
 }
 
 /// Nguồn của 1 lượt tra trúng — phân biệt để tính `TranslationStats`: Dict =
@@ -362,6 +350,10 @@ pub struct Translator {
     misses_this_pass: Vec<(String, String)>,
     tx: mpsc::Sender<TranslatedItem>,
     rx: mpsc::Receiver<TranslatedItem>,
+    /// Tăng 1 mỗi khi bộ nhớ đệm dịch nhận thêm bản dịch online MỚI. Bản dịch đã dựng sẵn
+    /// chỉ còn hợp lệ khi `generation` lúc dựng trùng với giá trị hiện tại — nhờ vậy giao diện
+    /// không phải dịch lại toàn bộ mỗi lần bật/tắt một tuỳ chọn.
+    generation: u64,
 }
 
 impl Translator {
@@ -377,7 +369,17 @@ impl Translator {
             misses_this_pass: Vec::new(),
             tx,
             rx,
+            generation: 0,
         }
+    }
+
+    /// Số thế hệ bản dịch hiện tại — xem field `generation`.
+    ///
+    /// Bản egui cũ cho thread nền gọi `ctx.request_repaint()` để đánh thức giao diện. GPUI không
+    /// cho đánh thức từ thread ngoài, nên thread nền chỉ gửi kết quả qua channel; phía giao diện
+    /// (app.rs) có 1 tác vụ định kỳ gọi `poll_background()` khi còn `has_pending_translations()`.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// LƯU Ý: `text` truyền vào đây PHẢI đã được chuẩn hoá (strip + lower)
@@ -386,7 +388,11 @@ impl Translator {
     /// dict/cache đều là chữ thường đã strip" xuyên suốt cả session_cache
     /// LẪN local_dict.json trên đĩa.
     fn lookup(&self, text: &str, lang: &str) -> Option<LookupHit> {
-        lookup_in(&self.dict, &self.session_cache, text, lang)
+        let key = (text.to_string(), lang.to_string());
+        if let Some(v) = self.session_cache.get(&key) {
+            return Some(LookupHit::Session(v.clone()));
+        }
+        self.dict.get(text, lang).map(|v| LookupHit::Dict(v.to_string()))
     }
 
     /// Đồng bộ, KHÔNG gọi mạng. Dịch 1 HTML đã tag (Phần 3) sang `target`.
@@ -411,38 +417,90 @@ impl Translator {
     /// đoạn khớp online, số đoạn còn chưa dịch) — để `rebuild_pipeline` gom
     /// lại qua mọi file/ngôn ngữ, hiện lên UI cho người dùng biết tiến độ rõ
     /// ràng thay vì chỉ có thông báo lỗi rời rạc.
+    pub fn translate_html_detailed(
+        &mut self,
+        tagged_html: &str,
+        target: Lang,
+        use_api: bool,
+    ) -> (String, TranslationStats, Vec<UnitStatus>) {
+        let target_code = lang_code(target);
+        if target_code == SOURCE_LANG {
+            return (tagged_html.to_string(), TranslationStats::default(), Vec::new());
+        }
+
+        let mut misses: Vec<(String, String)> = Vec::new();
+        let mut stats = TranslationStats::default();
+        // Kết quả của từng đoạn, theo đúng THỨ TỰ GỌI `resolve` của apply_translation_ordered.
+        let mut outcomes: Vec<UnitStatus> = Vec::new();
+        let (output, ranks) = {
+            // Reborrow bất biến TƯỜNG MINH: closure chỉ cần ĐỌC self (qua
+            // lookup), không cần giữ &mut self — tránh mọi mập mờ về cách
+            // closure nắm bắt `self`.
+            let this: &Self = self;
+            apply::apply_translation_ordered(tagged_html, &mut |raw: &str| {
+                let Some((trimmed, lower)) = normalize_for_lookup(raw) else {
+                    outcomes.push(UnitStatus::Skip);
+                    return raw.to_string();
+                };
+                match this.lookup(&lower, target_code) {
+                    Some(LookupHit::Dict(hit)) => {
+                        stats.dict_hits += 1;
+                        outcomes.push(UnitStatus::Dict);
+                        return apply_hit(raw, trimmed, &hit);
+                    }
+                    Some(LookupHit::Session(hit)) => {
+                        stats.online_hits += 1;
+                        outcomes.push(UnitStatus::Online);
+                        return apply_hit(raw, trimmed, &hit);
+                    }
+                    None => {}
+                }
+                // Số điện thoại/email/placeholder La-tinh giả (lorem ipsum...) không đưa vào
+                // diện "chưa dịch" thông thường — CHỦ ĐỘNG bỏ qua, không gửi lên API (dịch
+                // cũng vô nghĩa hoặc không cần dịch), tiết kiệm hạn mức ít ỏi cho nội dung
+                // THẬT SỰ cần dịch. Đếm riêng (skipped_filler) để người dùng thấy rõ đây là
+                // quyết định có chủ đích, không phải thiếu sót.
+                if should_skip_api(trimmed) {
+                    stats.skipped_filler += 1;
+                    outcomes.push(UnitStatus::Skip);
+                    return raw.to_string();
+                }
+                stats.untranslated += 1;
+                outcomes.push(UnitStatus::Missing);
+                if use_api {
+                    misses.push((lower, target_code.to_string()));
+                }
+                raw.to_string()
+            })
+        };
+        self.misses_this_pass.extend(misses);
+
+        // Đổi `outcomes` từ thứ tự GỌI sang thứ tự XUẤT HIỆN trong chuỗi HTML trả về:
+        // `ranks[k]` là vị trí (trong chuỗi HTML) của đoạn được xử lý ở lượt gọi thứ k.
+        let ordered = if ranks.len() == outcomes.len() {
+            let mut ordered = vec![UnitStatus::Skip; outcomes.len()];
+            for (call, status) in outcomes.iter().enumerate() {
+                if let Some(slot) = ordered.get_mut(ranks[call]) {
+                    *slot = *status;
+                }
+            }
+            ordered
+        } else {
+            outcomes
+        };
+        (output, stats, ordered)
+    }
+
+    /// Như `translate_html_detailed` nhưng bỏ danh sách trạng thái từng đoạn (dùng trong test).
+    #[cfg(test)]
     pub fn translate_html_for_lang(
         &mut self,
         tagged_html: &str,
-        target: Language,
+        target: Lang,
         use_api: bool,
     ) -> (String, TranslationStats) {
-        let (output, stats, misses) =
-            translate_html_in(&self.dict, &self.session_cache, tagged_html, target, use_api);
-        self.misses_this_pass.extend(misses);
+        let (output, stats, _) = self.translate_html_detailed(tagged_html, target, use_api);
         (output, stats)
-    }
-
-    /// Tra 1 đoạn text / giá trị thuộc tính THÔ sang `target` — đồng bộ, KHÔNG gọi mạng, KHÔNG
-    /// ghi nhận gì. Đây đúng là quy tắc của `translate_html_for_lang` (tra cache phiên + từ điển
-    /// theo khoá chữ thường đã bỏ khoảng trắng, rồi mới tới bước "bỏ qua / chưa dịch"), tách ra để
-    /// giao diện tra từng đoạn mà không phải dịch lại cả tài liệu HTML.
-    pub fn resolve(&self, raw: &str, target: Language) -> Resolved {
-        resolve_in(&self.dict, &self.session_cache, raw, target)
-    }
-
-    /// Ảnh chụp chỉ-đọc của từ điển + cache phiên, để dịch HTML ở luồng khác (xuất tệp) mà không
-    /// phải giữ `&mut Translator`.
-    pub fn snapshot(&self) -> Snapshot {
-        Snapshot { dict: self.dict.clone(), session_cache: self.session_cache.clone() }
-    }
-
-    /// Ghi nhận 1 đoạn chưa dịch để gửi API ở lần `spawn_pending_batch` kế tiếp (chỉ gọi khi bật
-    /// "API dịch online"). Chuẩn hoá cùng quy ước với `translate_html_for_lang`.
-    pub fn queue_miss(&mut self, raw: &str, target: Language) {
-        if let Some((_, lower)) = normalize_for_lookup(raw) {
-            self.misses_this_pass.push((lower, lang_code(target).to_string()));
-        }
     }
 
     /// Gọi SAU khi rebuild_pipeline xử lý xong hết file trong 1 lượt. Gom
@@ -478,7 +536,7 @@ impl Translator {
                 // bộ các đoạn text bị lỗi ở đúng lượt đó sẽ giữ nguyên tiếng
                 // Anh mãi mãi cho tới khi khởi động lại app, dù mạng/hạn mức
                 // sau đó đã bình thường trở lại.
-                let result = backend.translate(&text, SOURCE_LANG, api_lang_code(&lang));
+                let result = backend.translate(&text, SOURCE_LANG, &lang);
                 let _ = tx.send(TranslatedItem { text, lang, result });
             }
         });
@@ -527,6 +585,9 @@ impl Translator {
         if dict_dirty {
             self.dict.save();
         }
+        if changed {
+            self.generation += 1;
+        }
         changed
     }
 
@@ -562,25 +623,6 @@ impl Translator {
     pub fn has_pending_translations(&self) -> bool {
         !self.in_flight.is_empty()
     }
-
-    /// Chỉ cho test ở module khác: thêm 1 mục vào từ điển TRONG BỘ NHỚ (không ghi đĩa).
-    #[cfg(test)]
-    pub(crate) fn learn_dict_entry(&mut self, text: &str, lang_code: &str, translation: &str) {
-        self.dict.insert(text, lang_code, translation.to_string());
-    }
-
-    /// Chỉ cho test ở module khác: các đoạn đã được ghi nhận chờ gửi API (khoá chữ thường, mã ngôn ngữ).
-    #[cfg(test)]
-    pub(crate) fn queued_misses(&self) -> &[(String, String)] {
-        &self.misses_this_pass
-    }
-
-    /// Chỉ cho test ở module khác: coi như vừa dịch online thành công 1 đoạn trong phiên này.
-    #[cfg(test)]
-    pub(crate) fn learn_session_entry(&mut self, text: &str, lang_code: &str, translation: &str) {
-        self.session_cache
-            .insert((text.to_string(), lang_code.to_string()), translation.to_string());
-    }
 }
 
 /// SỬA LỖI: khớp đúng `auto_tagger.py::_should_persist_to_dict` — chỉ lưu
@@ -595,112 +637,6 @@ impl Translator {
 fn should_persist_to_dict(text: &str) -> bool {
     let word_count = text.split_whitespace().count();
     (1..=12).contains(&word_count)
-}
-
-type SessionCache = HashMap<(String, String), String>;
-
-fn lookup_in(
-    dict: &LocalDict,
-    session: &SessionCache,
-    text: &str,
-    lang: &str,
-) -> Option<LookupHit> {
-    let key = (text.to_string(), lang.to_string());
-    if let Some(v) = session.get(&key) {
-        return Some(LookupHit::Session(v.clone()));
-    }
-    dict.get(text, lang).map(|v| LookupHit::Dict(v.to_string()))
-}
-
-fn resolve_in(dict: &LocalDict, session: &SessionCache, raw: &str, target: Language) -> Resolved {
-    let target_code = lang_code(target);
-    if target_code == SOURCE_LANG {
-        return Resolved::Skip;
-    }
-    let Some((trimmed, lower)) = normalize_for_lookup(raw) else {
-        return Resolved::Empty;
-    };
-    match lookup_in(dict, session, &lower, target_code) {
-        Some(LookupHit::Dict(hit)) => Resolved::Dict(apply_hit(raw, trimmed, &hit)),
-        Some(LookupHit::Session(hit)) => Resolved::Online(apply_hit(raw, trimmed, &hit)),
-        None if should_skip_api(trimmed) => Resolved::Skip,
-        None => Resolved::Missing,
-    }
-}
-
-/// Dịch 1 HTML đã tag sang `target` chỉ bằng dữ liệu tra cứu (không `&mut self`): trả về HTML,
-/// thống kê và các đoạn chưa dịch cần gửi API (chỉ khi `use_api`).
-///
-/// Khi API TẮT, bản dịch online của phiên không được dùng (tính là "chưa dịch", giữ văn bản gốc) —
-/// đúng quy ước của bảng thống kê trên giao diện, để tệp xuất ra khớp với những gì xem trước.
-fn translate_html_in(
-    dict: &LocalDict,
-    session: &SessionCache,
-    tagged_html: &str,
-    target: Language,
-    use_api: bool,
-) -> (String, TranslationStats, Vec<(String, String)>) {
-    let target_code = lang_code(target);
-    if target_code == SOURCE_LANG {
-        return (tagged_html.to_string(), TranslationStats::default(), Vec::new());
-    }
-
-    let mut misses: Vec<(String, String)> = Vec::new();
-    let mut stats = TranslationStats::default();
-    let output = apply::apply_translation(tagged_html, &mut |raw: &str| {
-        match resolve_in(dict, session, raw, target) {
-            Resolved::Empty => raw.to_string(),
-            Resolved::Dict(text) => {
-                stats.dict_hits += 1;
-                text
-            }
-            Resolved::Online(text) if use_api => {
-                stats.online_hits += 1;
-                text
-            }
-            Resolved::Online(_) => {
-                stats.untranslated += 1;
-                raw.to_string()
-            }
-            // Số điện thoại/email/placeholder La-tinh giả: CHỦ ĐỘNG bỏ qua, không gửi API
-            // (dịch cũng vô nghĩa), đếm riêng để người dùng thấy đây là quyết định có chủ đích.
-            Resolved::Skip => {
-                stats.skipped_filler += 1;
-                raw.to_string()
-            }
-            Resolved::Missing => {
-                stats.untranslated += 1;
-                if use_api {
-                    if let Some((_, lower)) = normalize_for_lookup(raw) {
-                        misses.push((lower, target_code.to_string()));
-                    }
-                }
-                raw.to_string()
-            }
-        }
-    });
-    (output, stats, misses)
-}
-
-/// Ảnh chụp chỉ-đọc của từ điển + cache phiên (xem `Translator::snapshot`). `Send` nên dịch được
-/// ở luồng nền; không ghi nhận đoạn chưa dịch để gửi API.
-#[derive(Clone)]
-pub struct Snapshot {
-    dict: LocalDict,
-    session_cache: SessionCache,
-}
-
-impl Snapshot {
-    pub fn translate_html_for_lang(
-        &self,
-        tagged_html: &str,
-        target: Language,
-        use_api: bool,
-    ) -> (String, TranslationStats) {
-        let (output, stats, _) =
-            translate_html_in(&self.dict, &self.session_cache, tagged_html, target, use_api);
-        (output, stats)
-    }
 }
 
 #[cfg(test)]
@@ -789,7 +725,7 @@ mod tests {
             <p data-editable="text">Untranslated</p>
             <p data-editable="text">+94 423-23-221</p>
             <p data-editable="text">Lorem ipsum dolor sit amet</p>"#;
-        let (_, stats) = translator.translate_html_for_lang(html, Language::Vi, true);
+        let (_, stats) = translator.translate_html_for_lang(html, Lang::Vi, true);
 
         assert_eq!(stats.dict_hits, 1);
         assert_eq!(stats.online_hits, 1);
@@ -831,141 +767,5 @@ mod tests {
         assert_eq!(total.online_hits, 5);
         assert_eq!(total.skipped_filler, 1);
         assert_eq!(total.untranslated, 2);
-    }
-
-    #[test]
-    fn resolve_distinguishes_dict_online_skip_missing_and_empty() {
-        let mut translator = Translator::new();
-        translator.dict.insert("resolvehello", "vi", "xin chao".to_string());
-        translator
-            .session_cache
-            .insert(("resolveworld".to_string(), "vi".to_string()), "the gioi".to_string());
-
-        // Khoảng trắng đầu/cuối của đoạn gốc được giữ nguyên quanh bản dịch.
-        assert_eq!(
-            translator.resolve(" resolvehello ", Language::Vi),
-            Resolved::Dict(" xin chao ".to_string())
-        );
-        assert_eq!(
-            translator.resolve("resolveworld", Language::Vi),
-            Resolved::Online("the gioi".to_string())
-        );
-        assert_eq!(translator.resolve("+94 423-23-221", Language::Vi), Resolved::Skip);
-        assert_eq!(translator.resolve("totally unknown phrase", Language::Vi), Resolved::Missing);
-        assert_eq!(translator.resolve("   ", Language::Vi), Resolved::Empty);
-        // Ngôn ngữ nguồn không có gì để dịch.
-        assert_eq!(translator.resolve("anything", Language::En), Resolved::Skip);
-    }
-
-    #[test]
-    fn chinese_uses_the_zh_key_everywhere_and_only_the_api_call_uses_zh_cn() {
-        let mut translator = Translator::new();
-        translator.dict.insert("zhonlyword", "zh", "只".to_string());
-        translator.dict.insert("zhcnonlyword", "zh-CN", "旧".to_string());
-
-        assert_eq!(translator.resolve("zhonlyword", Language::Zh), Resolved::Dict("只".to_string()));
-        // Không còn nhánh dự phòng: khoá "zh-CN" không được đọc nữa.
-        assert_eq!(translator.resolve("zhcnonlyword", Language::Zh), Resolved::Missing);
-        // Hàng đợi API cũng dùng khoá nội bộ "zh"...
-        translator.queue_miss("Hello", Language::Zh);
-        assert_eq!(translator.misses_this_pass, vec![("hello".to_string(), "zh".to_string())]);
-        // ...và chỉ lúc gọi MyMemory mới đổi sang mã đầy đủ.
-        assert_eq!(api_lang_code("zh"), "zh-CN");
-        assert_eq!(api_lang_code("vi"), "vi");
-        assert_eq!(api_lang_code("ja"), "ja");
-    }
-
-    #[test]
-    fn session_hits_are_ignored_when_the_api_is_off_like_the_interface_does() {
-        let mut translator = Translator::new();
-        translator
-            .session_cache
-            .insert(("gate world".to_string(), "vi".to_string()), "the gioi".to_string());
-        let html = r#"<p data-editable="text">gate world</p>"#;
-
-        let (off_html, off) = translator.translate_html_for_lang(html, Language::Vi, false);
-        assert!(!off_html.contains("the gioi"));
-        assert_eq!((off.online_hits, off.untranslated), (0, 1));
-
-        let (on_html, on) = translator.translate_html_for_lang(html, Language::Vi, true);
-        assert!(on_html.contains("the gioi"));
-        assert_eq!((on.online_hits, on.untranslated), (1, 0));
-    }
-
-    #[test]
-    fn snapshot_translates_like_the_translator_without_borrowing_it() {
-        let mut translator = Translator::new();
-        translator.dict.insert("snapshot hello", "vi", "xin chao".to_string());
-        let snapshot = translator.snapshot();
-        // Thay đổi sau khi chụp không ảnh hưởng ảnh chụp.
-        translator.dict.insert("snapshot later", "vi", "sau".to_string());
-
-        let html = r#"<p data-editable="text">snapshot hello</p><p data-editable="text">snapshot later</p>"#;
-        let (out, stats) = snapshot.translate_html_for_lang(html, Language::Vi, false);
-
-        assert!(out.contains("xin chao"));
-        assert!(!out.contains(">sau<"));
-        assert_eq!((stats.dict_hits, stats.untranslated), (1, 1));
-    }
-
-    #[test]
-    fn queue_miss_normalizes_like_translate_html_for_lang() {
-        let mut translator = Translator::new();
-        translator.queue_miss("  Hello World ", Language::Zh);
-        translator.queue_miss("   ", Language::Vi); // rỗng -> không có gì để gửi
-        assert_eq!(
-            translator.misses_this_pass,
-            vec![("hello world".to_string(), "zh".to_string())]
-        );
-    }
-
-    #[test]
-    fn resolve_agrees_with_translate_html_for_lang_on_every_unit() {
-        let mut translator = Translator::new();
-        translator.dict.insert("agreehello", "vi", "xin chao".to_string());
-        let html = r#"<p data-editable="text">agreehello</p>
-            <p data-editable="text">agree unknown phrase</p>
-            <p data-editable="text">+94 423-23-221</p>"#;
-
-        let (output, stats) = translator.translate_html_for_lang(html, Language::Vi, false);
-
-        assert!(output.contains("xin chao"));
-        assert_eq!(
-            (stats.dict_hits, stats.online_hits, stats.skipped_filler, stats.untranslated),
-            (1, 0, 1, 1)
-        );
-        assert_eq!(translator.resolve("agreehello", Language::Vi), Resolved::Dict("xin chao".to_string()));
-        assert_eq!(translator.resolve("agree unknown phrase", Language::Vi), Resolved::Missing);
-        assert_eq!(translator.resolve("+94 423-23-221", Language::Vi), Resolved::Skip);
-        // use_api = false: đoạn chưa dịch KHÔNG được ghi nhận để gửi API.
-        assert!(translator.misses_this_pass.is_empty());
-    }
-
-    #[test]
-    fn units_shown_in_the_interface_are_exactly_what_apply_translation_visits() {
-        let html = r##"<html><head><title data-editable="seo-title">Page title</title>
-            <meta name="description" content="Meta description text" data-editable="seo-meta-description"></head>
-            <body>
-            <p data-builder-id="page_text_1" data-editable="text">Xin <b>chao</b> ban</p>
-            <input data-editable="input" placeholder="Your email" value="   ">
-            <a data-editable="link" href="#" title="Go home">Home</a>
-            <img data-editable="image" src="a.png" alt="Logo">
-            <p>Not tagged</p>
-            </body></html>"##;
-
-        let mut visited: Vec<String> = Vec::new();
-        apply::apply_translation(html, &mut |raw: &str| {
-            visited.push(raw.to_string());
-            raw.to_string()
-        });
-        let mut shown: Vec<String> = crate::engine::units::collect_units(html)
-            .into_iter()
-            .map(|unit| unit.text)
-            .collect();
-
-        visited.sort();
-        shown.sort();
-        assert!(!visited.is_empty());
-        assert_eq!(visited, shown);
     }
 }

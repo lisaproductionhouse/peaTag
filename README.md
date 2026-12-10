@@ -1,76 +1,75 @@
-# peaTag – giao diện desktop (GPUI)
+# peaTag
 
-Đang ghép dần lõi xử lý thật của bản egui cũ vào giao diện GPUI (giữ nguyên thiết kế giao diện).
+Công cụ desktop gắn thẻ HTML cho web builder, kế thừa ID khi cập nhật và dịch đa ngôn ngữ
+(EN / VI / ZH / JA). Giao diện viết bằng [GPUI](https://crates.io/crates/gpui); toàn bộ xử lý nằm
+trong module `engine`, không phụ thuộc giao diện.
 
-**Lượt 2/5 – lõi HTML/ID:** nạp tệp thật, gắn `data-builder-id` / `data-editable`, kế thừa ID ở chế độ Cập nhật.
-**Lượt 3/5 – dịch:** từ điển `local_dict.json`, API dịch chạy nền, 4 chỉ số thống kê.
-**Lượt 4A – xuất tệp:** ghi `{tên}_{ngôn ngữ}.html` hàng loạt, không ghi đè.
-Xem trước từng dòng HTML thật và diff từng từ ở Lượt 4B.
+## Tính năng
 
-## Chạy thử
+- **Nạp tệp**: kéo thả tệp hoặc cả thư mục vào cửa sổ (tự quét `.html` / `.htm`, kể cả thư mục
+  con), hoặc bấm **Chọn tệp**. Danh sách bên trái lọc được theo trạng thái.
+- **Hai chế độ**: *Tạo mới* và *Cập nhật* (đối chiếu bản mới với bản đã xuất trước đó).
+- **Gắn thẻ**: nội dung gốc là tiếng Anh. Mỗi phần tử nhận `data-builder-id`
+  (`{khu vực}_{loại}_{số}`) và `data-editable`; chỉ **thêm thuộc tính**, không thêm/xoá/đổi
+  chỗ thẻ nào. Ở chế độ Cập nhật, phần tử khớp với bản cũ kế thừa lại ID cũ, phần tử mới nhận
+  ID nối tiếp và ID đã bỏ không bao giờ được dùng lại.
+- **Dịch**: tra `local_dict.json` trước. **API dịch online mặc định TẮT**; khi bật, các đoạn chưa
+  có trong từ điển được dịch ở luồng nền, bản dịch mới tự lưu vào từ điển. Số điện thoại, email,
+  Lorem Ipsum không gửi đi dịch. Dịch cả `placeholder`, `alt`, `title`, `content`, `value`.
+- **Xem trước & đối chiếu**: hai khung song song (cuộn đồng bộ, cuộn ngang được), chuyển giữa
+  *Mã HTML* và *Xem trang*. Chế độ Cập nhật đánh dấu dòng thêm `+` / sửa `~` / xoá `−` và tô
+  từng từ bị đổi; đoạn chưa dịch được tô nền hổ phách.
+- **Xuất**: mặc định chọn cả 4 ngôn ngữ (EN cũng cần ra tệp đã gắn ID). Tệp xuất nằm **cạnh
+  tệp gốc**, tên `{tên}_{ngôn ngữ}.html` (ví dụ `index_vi.html`); trùng tên thì tự thêm `_v2`,
+  `_v3`… chứ không ghi đè. Nút xuất tự vô hiệu hoá khi API còn dịch dở.
 
-```bash
-cargo run
+## Chế độ Cập nhật hoạt động thế nào
+
+Giao diện chỉ có một vùng thả, nên peaTag **tự tìm bản đã xuất** nằm cạnh tệp mới: các tệp cùng
+thư mục, cùng tên gốc, có hậu tố ngôn ngữ (`index_en.html`, `index_vi_v2.html`…) và đã có
+`data-builder-id`. Mỗi ngôn ngữ lấy phiên bản cao nhất. Tên khớp bất kể hậu tố ngôn ngữ hay
+phiên bản (`index.html` ↔ `index_en.html`). Nếu bản đã xuất nằm ở nơi khác, kéo thả nó vào cửa
+sổ ở chế độ Cập nhật: tệp có hậu tố ngôn ngữ và đã có thẻ của peaTag được nhận làm bản đối chiếu
+thay vì thêm vào danh sách.
+
+## Chạy
+
+```
+cargo run --release
 ```
 
-Cần Rust stable bản mới (`rustup update`). Lần biên dịch đầu tiên khá lâu vì GPUI có nhiều phụ thuộc.
+Từ điển `local_dict.json` được đọc ở thư mục làm việc (bản debug) hoặc cạnh tệp `.exe` (bản
+release); chưa có thì bắt đầu rỗng. Định dạng:
 
-- **Windows:** Visual Studio Build Tools (MSVC + Windows SDK).
-- **macOS:** cần Xcode đầy đủ vì GPUI biên dịch shader Metal. Nếu báo thiếu công cụ `metal`, chạy `xcodebuild -downloadComponent MetalToolchain`.
-- **Linux (Debian/Ubuntu):** `sudo apt install build-essential pkg-config libfontconfig-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libvulkan1` và driver hỗ trợ Vulkan.
+```json
+{ "Liên hệ": { "en": "Contact", "zh-CN": "联系我们", "ja": "お問い合わせ" } }
+```
+
+Lưu ý: khoá ngôn ngữ Trung là `zh-CN` (không phải `zh`).
+
+CI (`.github/workflows/rust.yml`) biên dịch bản Windows và đăng `peatag.exe` làm artifact.
 
 ## Cấu trúc
 
 ```
 src/
-  main.rs            mở cửa sổ, đặt theme ban đầu theo hệ thống
-  theme.rs           bảng màu sáng/tối, màu nhấn #673ab7
-  assets.rs          nhúng bộ icon SVG vào file thực thi
-  model.rs           dữ liệu giao diện đọc (Lang, Segment, FileEntry...) dựng từ kết quả của engine
-  app.rs             view gốc: trạng thái, nạp tệp nền, đổi chế độ
-  app/header.rs      chế độ Tạo mới / Cập nhật, vùng nạp tệp, chọn theme
-  app/sidebar.rs     danh sách tệp, lọc theo trạng thái
-  app/workspace.rs   2 khung đối chiếu (Mã HTML / Xem trang), cuộn đồng bộ
-  app/footer.rs      ngôn ngữ xuất, tùy chọn, bảng thống kê, nút hành động chính
-  ui/components.rs   nút, công tắc, segmented control, nhãn trạng thái
-  ui/icons.rs        bộ icon SVG
-  engine/            lõi xử lý nghiệp vụ, KHÔNG phụ thuộc GPUI (cargo test chạy riêng được)
-    tagger/          gắn thẻ + kế thừa ID — chuyển nguyên văn từ bản egui (thêm duy nhất base_builder_id)
-    units.rs         "đơn vị dịch" của tài liệu đã gắn thẻ; phân loại thêm / sửa / xoá
-    project.rs       quét thư mục, đọc tệp, khớp tệp mới với bản đã xuất, pipeline gắn thẻ
-    naming.rs        quy tắc tên tệp xuất `{tên}_{ngôn ngữ}.html`
-    lang.rs          ngôn ngữ xử lý (EN / VI / ZH / JA)
-    translate/       từ điển local_dict.json, API dịch nền (MyMemory), thống kê — chuyển từ bản egui
-    export.rs        dịch HTML đã gắn thẻ rồi ghi tệp xuất hàng loạt
+├── main.rs            khởi tạo cửa sổ
+├── app.rs             trạng thái giao diện, nối giao diện với engine (dịch nền, nạp, xuất)
+├── app/               header · sidebar · workspace (2 khung) · footer
+├── ui/                thành phần dùng chung: icon, nút, công tắc, nhãn…
+├── theme.rs           bảng màu sáng/tối
+├── lang.rs            Lang: EN / VI / ZH / JA
+└── engine/            LÕI XỬ LÝ — không phụ thuộc giao diện
+    ├── tagger/        đọc HTML, gắn data-builder-id / data-editable, kế thừa ID
+    ├── translate/     từ điển, dịch online chạy nền, thống kê
+    ├── files.rs       nạp tệp/thư mục, khớp tên, tìm bản đã xuất
+    ├── pipeline.rs    nạp → khớp → gắn thẻ → dịch (có bộ nhớ đệm)
+    ├── view.rs        gióng hàng đối chiếu, tô cú pháp, đánh dấu đoạn dịch
+    ├── export.rs      xuất hàng loạt
+    └── doc.rs         kiểu dữ liệu dùng chung
 ```
 
-## Chế độ Cập nhật
+## Kiểm thử
 
-Giao diện chỉ có một vùng nạp, nên bản đã xuất được nhận theo hai cách:
-
-1. **Thả cùng lúc:** tệp nào đã mang `data-builder-id` được coi là bản đã xuất (tham chiếu, không hiện trong danh sách).
-2. **Tự tìm trên đĩa:** nếu không thả, peaTag tìm `<tên>_en.html` (hoặc `_en_v2`, bản mới nhất) cạnh tệp mới.
-
-Chỉ dùng bản **tiếng Anh** để kế thừa ID vì so khớp dựa vào nội dung gốc.
-
-## Dịch
-
-- **Tra từ điển trước:** `local_dict.json` (khoá là văn bản gốc tiếng Anh viết thường, giá trị theo mã `vi` / `zh` / `ja`; tiếng Trung chỉ dùng khoá `zh`). Khi chạy `cargo run` bản debug, file được đọc ở thư mục dự án; bản release đọc cạnh file `.exe`.
-- **API dịch online mặc định TẮT** khi mới khởi động. Bật công tắc ở chân trang thì các đoạn chưa dịch (của ngôn ngữ xuất đã chọn) được gửi đi dịch ở luồng nền, giao diện không đơ; bản dịch về tới đâu hiện tới đó. Đoạn ngắn (1–12 từ) được lưu tiếp vào `local_dict.json`.
-- **Không gửi đi dịch:** số điện thoại, email, Lorem Ipsum (tính vào "Bỏ qua"). Thông báo lỗi do API trả về không bị lưu nhầm thành bản dịch.
-- **Tắt công tắc API** thì các bản dịch online đã lấy được tính lại là "Chưa dịch" (giữ văn bản gốc), đúng quy ước của bảng thống kê.
-- Dịch cả thuộc tính `placeholder`, `alt`, `title`, `content`, `value`.
-- Gửi MyMemory thì tiếng Trung vẫn dùng mã `zh-CN` (chỉ đổi ở lúc gọi API, khoá trong từ điển vẫn là `zh`).
-- Nút xuất bị chặn khi API còn đang dịch dở, để không ra tệp lẫn tiếng Anh.
-
-## Xuất tệp
-
-- Mỗi tệp hợp lệ × mỗi ngôn ngữ đã chọn thành một tệp `{tên}_{ngôn ngữ}.html` nằm **cạnh tệp nguồn** (vd `index_vi.html`).
-- Trùng tên thì tự thêm `_v2`, `_v3`... — **không bao giờ ghi đè**. Tệp nguồn đã mang hậu tố (vd `index_en.html`) được bóc hậu tố cũ trước, không ra `index_en_en.html`.
-- Công tắc "Hậu tố ngôn ngữ" quyết định có nối `_vi`... vào `data-builder-id` hay không.
-- Chạy ở luồng nền. Xuất xong, tệp chuyển sang "Xong"; lỗi ghi tệp được báo trong thông báo và tệp đó vẫn ở trạng thái "Chờ".
-- Khi API tắt, bản dịch online lấy trong phiên **không** được ghi vào tệp xuất (khớp bảng thống kê: tắt = "Chưa dịch").
-
-## Còn lại
-
-- **Lượt 4B – xem trước từng dòng HTML thật, diff từng từ:** khung "Mã HTML" hiện vẫn là danh sách đoạn (có `data-builder-id`) như thiết kế ban đầu.
+`cargo test` chạy các bài kiểm tra của `engine` (gắn thẻ, kế thừa ID, từ điển, đặt tên tệp,
+gióng hàng đối chiếu, quy trình xử lý…).

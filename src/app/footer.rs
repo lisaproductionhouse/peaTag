@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, ClickEvent, Context, FontWeight, Hsla, SharedString};
 
 use super::{Mode, PeaTagApp};
-use crate::model::Lang;
+use crate::lang::Lang;
 use crate::theme::{ActiveTheme, Theme};
 use crate::ui::components::{fmt_int, icon, toggle};
 use crate::ui::icons::Icon;
@@ -52,31 +52,24 @@ impl PeaTagApp {
             .items_center()
             .gap(px(16.))
             .child(
-                toggle("opt-online-api", "API dịch online", self.options.online_api, &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.set_online_api(!this.options.online_api, cx);
-                    },
-                )),
+                toggle("opt-online-api", "API dịch online", self.options.online_api, &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_online_api(cx))),
             )
             .child(
-                toggle("opt-lang-suffix", "Hậu tố ngôn ngữ", self.options.lang_suffix, &t).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
-                        this.options.lang_suffix = !this.options.lang_suffix;
-                        cx.notify();
-                    },
-                )),
+                toggle("opt-lang-suffix", "Hậu tố ngôn ngữ", self.options.lang_suffix, &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_lang_suffix(cx))),
             );
 
         // Bảng thống kê 2×2 theo trạng thái bản dịch. Tắt API dịch online thì các đoạn
         // cần dịch online chuyển sang "Chưa dịch".
-        let counts = self.translation_stats();
+        let counts = self.stats;
         let online_on = self.options.online_api;
         let (online_value, online_color) = if online_on {
-            (fmt_int(counts.online), t.text)
+            (fmt_int(counts.online_hits), t.text)
         } else {
             ("Tắt".to_string(), t.text_subtle)
         };
-        let missing_color = if counts.missing > 0 { t.warning } else { t.text };
+        let missing_color = if counts.untranslated > 0 { t.warning } else { t.text };
         let stats = div()
             .flex()
             .gap(px(18.))
@@ -86,7 +79,7 @@ impl PeaTagApp {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(stat("Khớp từ điển", fmt_int(counts.dict), t.text, &t))
+                    .child(stat("Khớp từ điển", fmt_int(counts.dict_hits), t.text, &t))
                     .child(stat("Dịch online", online_value, online_color, &t)),
             )
             .child(
@@ -94,8 +87,8 @@ impl PeaTagApp {
                     .flex()
                     .flex_col()
                     .gap(px(3.))
-                    .child(stat("Bỏ qua", fmt_int(counts.skipped), t.text, &t))
-                    .child(stat("Chưa dịch", fmt_int(counts.missing), missing_color, &t)),
+                    .child(stat("Bỏ qua", fmt_int(counts.skipped_filler), t.text, &t))
+                    .child(stat("Chưa dịch", fmt_int(counts.untranslated), missing_color, &t)),
             );
 
         // Nút hành động chính, kèm lý do khi chưa bấm được.
@@ -106,9 +99,8 @@ impl PeaTagApp {
             Some("Chọn ít nhất một ngôn ngữ xuất")
         } else if output == 0 {
             Some("Sửa các tệp lỗi trước khi xuất")
-        } else if self.options.online_api && self.translator.has_pending_translations() {
-            // Như bản egui: chặn xuất khi API còn đang dịch dở, tránh ra tệp lẫn tiếng Anh.
-            Some("Đang chờ API dịch online trả kết quả")
+        } else if self.is_translating() {
+            Some("Đang chờ API dịch online…")
         } else {
             None
         };

@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, ExternalPaths, FontWeight, SharedString};
 
 use super::{Filter, Mode, PeaTagApp};
-use crate::model::FileStatus;
+use crate::engine::doc::FileStatus;
 use crate::theme::{ActiveTheme, Theme};
 use crate::ui::components::{empty_state, fmt_int, fmt_kb, icon, icon_button, pill, status_colors};
 use crate::ui::icons::Icon;
@@ -134,20 +134,25 @@ impl PeaTagApp {
 
         // Chế độ Cập nhật: hiện số thay đổi; Tạo mới: hiện trạng thái tệp.
         let trailing: AnyElement = if self.mode == Mode::Update && file.status != FileStatus::Error {
-            let (added, modified, removed) = file.change_counts();
-            if added + modified + removed == 0 {
-                div().text_size(px(11.5)).text_color(t.text_subtle).child("Không đổi").into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(px(6.))
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(added > 0, |el| el.child(div().text_color(t.success).child(format!("+{added}"))))
-                    .when(modified > 0, |el| el.child(div().text_color(t.info).child(format!("~{modified}"))))
-                    .when(removed > 0, |el| el.child(div().text_color(t.danger).child(format!("−{removed}"))))
-                    .into_any_element()
+            match file.summary {
+                // Chưa có bản đã xuất nào để so: tệp mới hoàn toàn.
+                None => pill("Mới", t.success, t.success_soft).into_any_element(),
+                Some(counts) if counts.total() == 0 => {
+                    div().text_size(px(11.5)).text_color(t.text_subtle).child("Không đổi").into_any_element()
+                }
+                Some(counts) => {
+                    let (added, modified, removed) = (counts.added, counts.modified, counts.removed);
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(added > 0, |el| el.child(div().text_color(t.success).child(format!("+{added}"))))
+                        .when(modified > 0, |el| el.child(div().text_color(t.info).child(format!("~{modified}"))))
+                        .when(removed > 0, |el| el.child(div().text_color(t.danger).child(format!("−{removed}"))))
+                        .into_any_element()
+                }
             }
         } else {
             let (fg, bg) = status_colors(file.status, t);

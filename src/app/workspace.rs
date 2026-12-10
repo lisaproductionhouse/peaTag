@@ -1,4 +1,7 @@
 //! Khu làm việc trung tâm: thanh công cụ và 2 khung song song để xem trước, đối chiếu.
+//!
+//! Dữ liệu 2 khung do `engine::view` dựng sẵn (xem `PeaTagApp::pair_data`); file này chỉ đổi
+//! "vai trò màu" (`Tone`) sang màu của theme và vẽ.
 
 use std::ops::Range;
 
@@ -8,7 +11,9 @@ use gpui::{
 };
 
 use super::{Mode, PaneView, PeaTagApp};
-use crate::model::{Change, FileEntry, FileStatus, Lang, TrStatus};
+use crate::engine::doc::{Change, FileStatus, HtmlDoc};
+use crate::engine::view::{CodeLine, PageBlock, PaneData, Tone};
+use crate::lang::Lang;
 use crate::theme::{mono_font, ActiveTheme, Theme};
 use crate::ui::components::{
     button, change_colors, empty_state, icon, icon_button, pill, segment, segmented, status_colors,
@@ -22,15 +27,18 @@ enum Side {
     Right,
 }
 
-/// Một dòng nội dung của khung, đã chọn theo chế độ, phía khung và ngôn ngữ.
-struct Row {
-    tag: &'static str,
-    key: SharedString,
-    text: SharedString,
-    mark: Option<Change>,
-    /// Chưa có bản dịch: đang tạm hiển thị văn bản gốc tiếng Anh.
-    untranslated: bool,
-}
+/// Chiều cao cố định của một dòng mã. Mọi dòng (kể cả dòng đệm và dòng trống) cao đúng bằng
+/// nhau nên 2 khung luôn thẳng hàng khi cuộn đồng bộ.
+const LINE_HEIGHT: f32 = 21.0;
+/// Bề rộng ước lượng của một ô ký tự trong font đơn cách cỡ 12,5 (hơi dư để không bị cắt chữ
+/// cuối dòng khi cuộn ngang).
+const CELL_WIDTH: f32 = 7.9;
+/// Phần cố định của mỗi dòng: cột số dòng (40) + cột dấu (14) + lề phải (16) + dư.
+const GUTTER_WIDTH: f32 = 40.0 + 14.0 + 16.0 + 8.0;
+/// Tệp ngắn hơn ngưỡng này được dựng đủ mọi dòng; tệp dài hơn chỉ dựng các dòng đang nhìn
+/// thấy (cộng vùng đệm) để cuộn vẫn mượt.
+const WINDOW_THRESHOLD: usize = 400;
+const WINDOW_OVERSCAN: usize = 30;
 
 impl PeaTagApp {
     pub(super) fn render_workspace(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -50,7 +58,7 @@ impl PeaTagApp {
                     )
                     .child(
                         div().pt(px(8.)).child(
-                            button("empty-pick-files", "Chọn tệp", &t)
+                            button("pick-files-empty", "Chọn tệp", &t)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
                         ),
                     ),
@@ -69,7 +77,9 @@ impl PeaTagApp {
             .flex_1()
             .min_w_0()
             .child(self.render_toolbar(ix, file, &t, cx))
-            .when_some(file.error.clone(), |el, message| el.child(error_banner(message, &t)))
+            .when_some(file.error.clone().map(SharedString::from), |el, message| {
+                el.child(error_banner(message, &t))
+            })
             .child(
                 div()
                     .flex()
@@ -84,10 +94,13 @@ impl PeaTagApp {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, ix: usize, file: &FileEntry, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, ix: usize, file: &HtmlDoc, t: &Theme, cx: &Context<Self>) -> impl IntoElement {
         let (status_fg, status_bg) = status_colors(file.status, t);
-        let (added, modified, removed) = file.change_counts();
-        let show_changes = self.mode == Mode::Update && file.status != FileStatus::Error;
+        // Số thay đổi của chính cặp khung đang xem (khớp với các dấu + ~ − bên dưới).
+        let counts = self.pair_data(file).map(|pair| pair.counts).unwrap_or_default();
+        let show_changes = self.mode == Mode::Update
+            && file.status != FileStatus::Error
+            && file.old.contains_key(&self.preview_lang);
 
         let title = div()
             .flex()
@@ -116,9 +129,9 @@ impl PeaTagApp {
                 .flex_none()
                 .items_center()
                 .gap(px(6.))
-                .child(pill(format!("+{added} thêm"), t.success, t.success_soft))
-                .child(pill(format!("~{modified} sửa"), t.info, t.info_soft))
-                .child(pill(format!("−{removed} xoá"), t.danger, t.danger_soft))
+                .child(pill(format!("+{} thêm", counts.added), t.success, t.success_soft))
+                .child(pill(format!("~{} sửa", counts.modified), t.info, t.info_soft))
+                .child(pill(format!("−{} xoá", counts.removed), t.danger, t.danger_soft))
         });
 
         let controls = div()
@@ -164,7 +177,7 @@ impl PeaTagApp {
 
     fn render_pane(
         &self,
-        file: &FileEntry,
+        file: &HtmlDoc,
         side: Side,
         code_style: &TextStyle,
         t: &Theme,
@@ -178,30 +191,55 @@ impl PeaTagApp {
         let (title, subtitle): (&'static str, SharedString) = match (self.mode, side) {
             (Mode::Create, Side::Left) => ("Bản gốc", format!("{}, chưa gắn thẻ", lang.name()).into()),
             (Mode::Create, Side::Right) => ("Bản xuất", format!("{}, xuất ra {output}", lang.name()).into()),
-            (Mode::Update, Side::Left) => ("Bản đã xuất", format!("{}, lần xuất trước", lang.name()).into()),
+            (Mode::Update, Side::Left) => {
+                let previous = file
+                    .old
+                    .get(&lang)
+                    .and_then(|old| old.path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned());
+                let text = match previous {
+                    Some(name) => format!("{}, {name}", lang.name()),
+                    None => format!("{}, lần xuất trước", lang.name()),
+                };
+                ("Bản đã xuất", text.into())
+            }
             (Mode::Update, Side::Right) => ("Bản cập nhật", format!("{}, ghi vào {output}", lang.name()).into()),
         };
 
         let blocked = match side {
-            Side::Right if file.status == FileStatus::Error => Some((
+            Side::Right if file.error.is_some() => Some((
                 Icon::Alert,
                 "Chưa xuất được tệp này",
                 "Sửa lỗi nêu ở phía trên rồi nạp lại tệp để xem bản xuất.",
+            )),
+            Side::Left if file.error.is_some() => Some((
+                Icon::Alert,
+                "Chưa có nội dung để hiển thị",
+                "Tệp này chưa đọc được. Sửa lỗi nêu ở phía trên rồi nạp lại tệp.",
             )),
             Side::Right if self.export_langs.is_empty() => Some((
                 Icon::Globe,
                 "Chưa chọn ngôn ngữ xuất",
                 "Chọn EN, VI, ZH hoặc JA ở thanh dưới cùng để xem trước bản xuất.",
             )),
+            Side::Left if self.mode == Mode::Update && !file.old.contains_key(&lang) => Some((
+                Icon::Folder,
+                "Chưa có bản đã xuất",
+                "peaTag tìm các tệp {tên}_{ngôn ngữ}.html nằm cạnh tệp gốc. Hãy xuất ở chế độ Tạo mới trước, hoặc kéo thả bản đã xuất vào cửa sổ.",
+            )),
             _ => None,
         };
 
-        let rows = blocked
-            .is_none()
-            .then(|| build_rows(file, self.mode, side, lang, self.options.online_api, self.options.lang_suffix));
-        let missing = rows
-            .as_ref()
-            .map_or(0, |rows| rows.iter().filter(|row| row.untranslated).count());
+        let pair = if blocked.is_none() || side == Side::Right {
+            self.pair_data(file)
+        } else {
+            None
+        };
+        // Đoạn chưa dịch của ngôn ngữ đang xem.
+        let missing = file
+            .outputs
+            .get(&self.preview_lang)
+            .map_or(0, |output| output.missing);
 
         // Bên trái: nhãn ngôn ngữ cố định. Bên phải: số đoạn chưa dịch và chuyển ngôn ngữ xem trước.
         let header_right: AnyElement = match side {
@@ -211,7 +249,7 @@ impl PeaTagApp {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .when(missing > 0, |el| {
+                .when(missing > 0 && blocked.is_none(), |el| {
                     el.child(pill(format!("{missing} chưa dịch"), t.warning, t.warning_soft))
                 })
                 .when(!self.export_langs.is_empty(), |el| {
@@ -226,11 +264,13 @@ impl PeaTagApp {
                 .into_any_element(),
         };
 
-        let body: AnyElement = match (blocked, rows) {
+        let body: AnyElement = match (blocked, pair) {
             (Some((ic, heading, description)), _) => empty_state(ic, heading, description, t).into_any_element(),
-            (None, rows) => {
-                let rows = rows.unwrap_or_default();
-                let keyed = !(self.mode == Mode::Create && side == Side::Left);
+            (None, Some(pair)) => {
+                let data = match side {
+                    Side::Left => &pair.left,
+                    Side::Right => &pair.right,
+                };
                 // Cuộn đồng bộ: cả 2 khung dùng chung một ScrollHandle.
                 let scroll = match side {
                     Side::Right if !self.sync_scroll => &self.scroll_right,
@@ -244,10 +284,17 @@ impl PeaTagApp {
                     output
                 };
                 match self.view {
-                    PaneView::Code => code_view(id, &rows, lang, keyed, scroll, code_style, t),
-                    PaneView::Page => page_view(id, file, &rows, &url, scroll, t),
+                    PaneView::Code => code_view(id, data, pair.widest, scroll, code_style, t),
+                    PaneView::Page => page_view(id, file, data, &url, scroll, t),
                 }
             }
+            (None, None) => empty_state(
+                Icon::Globe,
+                "Chưa có bản xuất",
+                "Chọn ít nhất một ngôn ngữ xuất để xem trước.",
+                t,
+            )
+            .into_any_element(),
         };
 
         div()
@@ -287,120 +334,53 @@ impl PeaTagApp {
     }
 }
 
-fn marked(change: Change) -> Option<Change> {
-    (change != Change::Same).then_some(change)
-}
-
-/// Chọn nội dung cho từng khung:
-/// - Tạo mới: trái là bản gốc tiếng Anh, phải là bản xuất theo ngôn ngữ xem trước.
-/// - Cập nhật: trái là bản đã xuất (đánh dấu đoạn sửa/xoá), phải là bản mới (đánh dấu đoạn thêm/sửa).
-///
-/// Ở khung phải, đoạn chưa có bản dịch được gắn cờ `untranslated`.
-fn build_rows(
-    file: &FileEntry,
-    mode: Mode,
-    side: Side,
-    lang: Lang,
-    online_api: bool,
-    id_suffix: bool,
-) -> Vec<Row> {
-    file.segments
-        .iter()
-        .filter_map(|seg| {
-            let (text, mark, untranslated) = match (mode, side, seg.change) {
-                (Mode::Create, _, Change::Removed) => return None,
-                (Mode::Create, Side::Left, _) => (seg.source(), None, false),
-                (Mode::Update, Side::Left, Change::Added) => return None,
-                (Mode::Update, Side::Left, change) => (seg.prev_text(lang, online_api), marked(change), false),
-                (Mode::Update, Side::Right, Change::Removed) => return None,
-                (mode, Side::Right, change) => {
-                    let (text, status) = seg.output(lang, online_api);
-                    let mark = if mode == Mode::Update { marked(change) } else { None };
-                    (text, mark, status == TrStatus::Missing)
-                }
-            };
-            Some(Row { tag: seg.tag, key: seg.key_for(lang, id_suffix), text, mark, untranslated })
-        })
-        .collect()
-}
-
-/// Chuỗi mã kèm các vùng tô màu cú pháp.
-struct CodeText {
-    text: String,
-    highlights: Vec<(Range<usize>, HighlightStyle)>,
-}
-
-impl CodeText {
-    fn new() -> Self {
-        Self { text: String::new(), highlights: Vec::new() }
-    }
-
-    fn push(&mut self, s: &str, color: Option<Hsla>, background: Option<Hsla>) -> &mut Self {
-        let start = self.text.len();
-        self.text.push_str(s);
-        if color.is_some() || background.is_some() {
-            let style = HighlightStyle { color, background_color: background, ..Default::default() };
-            self.highlights.push((start..self.text.len(), style));
-        }
-        self
-    }
-
-    fn build(self, base: &TextStyle) -> StyledText {
-        StyledText::new(self.text).with_default_highlights(base, self.highlights)
+/// Vai trò màu → màu của theme hiện tại.
+fn tone_color(tone: Tone, t: &Theme) -> Hsla {
+    match tone {
+        Tone::Punct => t.code_punct,
+        Tone::Tag => t.code_tag,
+        Tone::AttrName => t.code_attr,
+        Tone::AttrValue => t.code_value,
+        Tone::Success => t.success,
+        Tone::Warning => t.warning,
+        Tone::Danger => t.danger,
+        Tone::AccentSoft => t.accent_soft,
+        Tone::SuccessSoft => t.success_soft,
+        Tone::DangerSoft => t.danger_soft,
     }
 }
 
-fn html_root(lang: Lang, open: bool, t: &Theme) -> CodeText {
-    let mut code = CodeText::new();
-    if open {
-        code.push("<", Some(t.code_punct), None)
-            .push("html", Some(t.code_tag), None)
-            .push(" ", None, None)
-            .push("lang", Some(t.code_attr), None)
-            .push("=\"", Some(t.code_punct), None)
-            .push(lang.tag(), Some(t.code_value), None)
-            .push("\">", Some(t.code_punct), None);
-    } else {
-        code.push("</", Some(t.code_punct), None)
-            .push("html", Some(t.code_tag), None)
-            .push(">", Some(t.code_punct), None);
+/// Khoảng các dòng cần dựng. Tệp ngắn dựng đủ; tệp dài chỉ dựng phần đang nhìn thấy dựa trên vị
+/// trí cuộn (mọi dòng cao đúng `LINE_HEIGHT` nên suy ra được dòng nào đang ở đâu).
+fn visible_lines(total: usize, scroll: &ScrollHandle) -> Range<usize> {
+    if total <= WINDOW_THRESHOLD {
+        return 0..total;
     }
-    code
-}
-
-/// Một phần tử HTML; thuộc tính data-builder-id do peaTag gắn được tô nền màu nhấn.
-fn html_element(row: &Row, keyed: bool, t: &Theme) -> CodeText {
-    let mut code = CodeText::new();
-    code.push("<", Some(t.code_punct), None).push(row.tag, Some(t.code_tag), None);
-    if keyed {
-        let mark = Some(t.accent_soft);
-        code.push(" ", None, None)
-            .push("data-builder-id", Some(t.code_attr), mark)
-            .push("=\"", Some(t.code_punct), mark)
-            .push(&row.key, Some(t.code_value), mark)
-            .push("\"", Some(t.code_punct), mark);
-    }
-    code.push(">", Some(t.code_punct), None)
-        .push(&row.text, None, None)
-        .push("</", Some(t.code_punct), None)
-        .push(row.tag, Some(t.code_tag), None)
-        .push(">", Some(t.code_punct), None);
-    if row.untranslated {
-        code.push("  <!-- chưa dịch -->", Some(t.warning), None);
-    }
-    code
+    // Dấu của độ lệch cuộn không quan trọng nên lấy giá trị tuyệt đối.
+    let scrolled = f32::from(scroll.offset().y).abs();
+    let reported = f32::from(scroll.bounds().size.height);
+    // Lần dựng đầu tiên chưa biết chiều cao khung: dùng giá trị rộng rãi.
+    let viewport = if reported > 1.0 { reported } else { 1200.0 };
+    let first = ((scrolled / LINE_HEIGHT) as usize).saturating_sub(WINDOW_OVERSCAN);
+    let last = (((scrolled + viewport) / LINE_HEIGHT) as usize + WINDOW_OVERSCAN).min(total);
+    first.min(total)..last
 }
 
 fn code_view(
     id: ElementId,
-    rows: &[Row],
-    lang: Lang,
-    keyed: bool,
+    data: &PaneData,
+    widest: usize,
     scroll: &ScrollHandle,
     base: &TextStyle,
     t: &Theme,
 ) -> AnyElement {
-    let last = rows.len() + 2;
+    let total = data.lines.len();
+    let range = visible_lines(total, scroll);
+    let above = range.start as f32 * LINE_HEIGHT;
+    let below = (total - range.end) as f32 * LINE_HEIGHT;
+    // Đủ rộng để chứa dòng dài nhất: phần vượt khung được cuộn ngang.
+    let content_width = px(GUTTER_WIDTH + widest as f32 * CELL_WIDTH);
+
     div()
         .id(id)
         .flex()
@@ -408,39 +388,73 @@ fn code_view(
         .flex_1()
         .min_h_0()
         .py(px(10.))
-        .overflow_y_scroll()
+        .overflow_scroll()
         .track_scroll(scroll)
         .font_family(mono_font())
         .text_size(px(12.5))
-        .line_height(px(21.))
-        .child(code_line(1, None, false, 0., html_root(lang, true, t).build(base), t))
-        .children(rows.iter().enumerate().map(|(i, row)| {
-            code_line(i + 2, row.mark, row.untranslated, 18., html_element(row, keyed, t).build(base), t)
-        }))
-        .child(code_line(last, None, false, 0., html_root(lang, false, t).build(base), t))
+        .line_height(px(LINE_HEIGHT))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .min_w(content_width)
+                .when(above > 0., |el| el.child(div().flex_none().h(px(above))))
+                .children(
+                    data.lines[range.clone()]
+                        .iter()
+                        .map(|line| code_line(line, base, t)),
+                )
+                .when(below > 0., |el| el.child(div().flex_none().h(px(below)))),
+        )
         .into_any_element()
 }
 
-fn code_line(
-    number: usize,
-    mark: Option<Change>,
-    untranslated: bool,
-    indent: f32,
-    content: StyledText,
-    t: &Theme,
-) -> impl IntoElement {
-    let colors = mark.and_then(|change| change_colors(change, t));
-    let sign = match mark {
+/// Nội dung một dòng kèm các vùng tô màu. `None` với dòng trống / dòng đệm.
+fn styled_line(line: &CodeLine, base: &TextStyle, t: &Theme) -> Option<StyledText> {
+    if line.text.is_empty() && !line.untranslated {
+        return None;
+    }
+    let mut text = line.text.clone();
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = line
+        .spans
+        .iter()
+        .map(|(range, style)| {
+            (
+                range.clone(),
+                HighlightStyle {
+                    color: style.fg.map(|tone| tone_color(tone, t)),
+                    background_color: style.bg.map(|tone| tone_color(tone, t)),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    if line.untranslated {
+        let start = text.len();
+        text.push_str("  <!-- chưa dịch -->");
+        highlights.push((
+            start..text.len(),
+            HighlightStyle { color: Some(t.warning), ..Default::default() },
+        ));
+    }
+    Some(StyledText::new(text).with_default_highlights(base, highlights))
+}
+
+fn code_line(line: &CodeLine, base: &TextStyle, t: &Theme) -> impl IntoElement {
+    let colors = line.mark.and_then(|change| change_colors(change, t));
+    let sign = match line.mark {
         Some(Change::Added) => "+",
         Some(Change::Modified) => "~",
         Some(Change::Removed) => "−",
         _ => "",
     };
     // Nền hổ phách (chưa dịch) được ưu tiên hơn nền của đánh dấu thay đổi.
-    let background = if untranslated { Some(t.warning_soft) } else { colors.map(|(_, soft)| soft) };
+    let background = if line.untranslated { Some(t.warning_soft) } else { colors.map(|(_, soft)| soft) };
     div()
         .flex()
         .flex_none()
+        .h(px(LINE_HEIGHT))
         .pr(px(16.))
         .when_some(background, |el, color| el.bg(color))
         .child(
@@ -451,7 +465,7 @@ fn code_line(
                 .w(px(40.))
                 .pr(px(10.))
                 .text_color(t.line_number)
-                .child(number.to_string()),
+                .children(line.number.map(|number| number.to_string())),
         )
         .child(
             div()
@@ -460,17 +474,22 @@ fn code_line(
                 .text_color(colors.map(|(fg, _)| fg).unwrap_or(t.line_number))
                 .child(sign),
         )
-        .child(div().flex_1().min_w_0().pl(px(indent)).child(content))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .children(styled_line(line, base, t)),
+        )
 }
 
 /// Mô phỏng trang web đã dựng, đặt trong khung trình duyệt.
-fn page_view(id: ElementId, file: &FileEntry, rows: &[Row], url: &str, scroll: &ScrollHandle, t: &Theme) -> AnyElement {
-    let title = rows
-        .iter()
-        .find(|row| row.tag == "title")
-        .map(|row| row.text.clone())
-        .unwrap_or_else(|| file.name.clone());
-    let url = format!("pea.studio/{url}");
+fn page_view(id: ElementId, file: &HtmlDoc, data: &PaneData, url: &str, scroll: &ScrollHandle, t: &Theme) -> AnyElement {
+    let title: SharedString = data
+        .title
+        .clone()
+        .unwrap_or_else(|| file.name.clone())
+        .into();
+    let url = url.to_string();
     let dot = || div().size(px(8.)).rounded_full().bg(t.border_strong);
 
     let chrome = div()
@@ -545,15 +564,15 @@ fn page_view(id: ElementId, file: &FileEntry, rows: &[Row], url: &str, scroll: &
                         .gap(px(4.))
                         .px(px(12.))
                         .py(px(16.))
-                        .children(rows.iter().filter(|row| row.tag != "title").map(|row| page_block(row, t))),
+                        .children(data.blocks.iter().map(|block| page_block(block, t))),
                 ),
         )
         .into_any_element()
 }
 
-fn page_block(row: &Row, t: &Theme) -> impl IntoElement {
-    let text = row.text.clone();
-    let content: AnyElement = match row.tag {
+fn page_block(block: &PageBlock, t: &Theme) -> impl IntoElement {
+    let text = block.text.clone();
+    let content: AnyElement = match block.tag {
         "h1" => div()
             .text_size(px(22.))
             .line_height(px(29.))
@@ -620,12 +639,12 @@ fn page_block(row: &Row, t: &Theme) -> impl IntoElement {
     };
 
     // Vạch màu bên trái: đoạn thêm / sửa / xoá, hoặc hổ phách nếu chưa dịch. Nền hổ phách được ưu tiên.
-    let colors = row.mark.and_then(|change| change_colors(change, t));
+    let colors = block.mark.and_then(|change| change_colors(change, t));
     let bar = colors
         .map(|(fg, _)| fg)
-        .or(row.untranslated.then_some(t.warning))
+        .or(block.untranslated.then_some(t.warning))
         .unwrap_or(transparent_black());
-    let background = if row.untranslated { Some(t.warning_soft) } else { colors.map(|(_, soft)| soft) };
+    let background = if block.untranslated { Some(t.warning_soft) } else { colors.map(|(_, soft)| soft) };
     div()
         .flex()
         .flex_none()
@@ -660,7 +679,7 @@ fn error_banner(message: SharedString, t: &Theme) -> impl IntoElement {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.danger)
-                            .child("Không phân tích được tệp này"),
+                            .child("Không đọc được tệp này"),
                     )
                     .child(div().text_color(t.text_muted).child(message)),
             ),

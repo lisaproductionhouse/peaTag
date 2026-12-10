@@ -2,7 +2,7 @@
 name = "peatag"
 version = "0.1.0"
 edition = "2021"
-description = "peaTag – giao diện desktop GPUI ghép lõi xử lý HTML thật (nạp tệp, gắn thẻ, kế thừa ID, dịch)"
+description = "peaTag – gắn thẻ HTML, kế thừa ID và dịch đa ngôn ngữ; giao diện desktop viết bằng GPUI"
 publish = false
 
 [dependencies]
@@ -10,20 +10,27 @@ publish = false
 gpui = "0.2"
 anyhow = "1"
 
-# --- Lõi xử lý HTML (chuyển từ bản egui; bản egui cũ đã bỏ eframe/egui) ---
-# Quét thư mục tìm .html / .htm khi thả cả thư mục.
-walkdir = "2"
-# Parse / duyệt / sửa cây HTML. Giữ đúng phiên bản của bản egui: bộ ba này phải khớp nhau
-# (scraper 0.27 <-> html5ever 0.39 <-> ego-tree 0.11), đổi riêng lẻ sẽ lỗi biên dịch.
-# Feature "deterministic" giữ thứ tự thuộc tính ổn định để cùng một đầu vào luôn cho cùng một đầu ra.
+# ---- Lõi xử lý (module `engine`), chuyển từ bản egui gốc ----------------------------------
+# Các phiên bản dưới đây GIỮ NGUYÊN như bản egui đã biên dịch được (Cargo.lock cũ khoá
+# scraper 0.27.0, html5ever 0.39.0, ego-tree 0.11.0, similar 3.2.0, ureq 3.4.0).
+#
+# Tagger: scraper bọc html5ever + selectors để parse/query bằng CSS selector. html5ever và
+# ego-tree được khai báo TRỰC TIẾP (không chỉ qua scraper) vì code tự dựng
+# html5ever::Attribute/QualName để bơm thuộc tính — version PHẢI khớp với bản scraper dùng nội
+# bộ để cargo resolve về CÙNG MỘT bản, tránh lỗi "expected html5ever::Attribute, found
+# html5ever::Attribute" do 2 version khác nhau không unify type cho nhau. Feature
+# "deterministic" giữ thứ tự thuộc tính ổn định (cần cho việc xác định vị trí đoạn dịch).
 scraper = { version = "0.27", features = ["deterministic"] }
 html5ever = "0.39"
 ego-tree = "0.11"
 regex = "1"
 
-# --- Dịch (chuyển từ bản egui) ---
-# serde_json: đọc/ghi local_dict.json và đọc phản hồi JSON của API dịch.
+# Hệ thống dịch: serde_json đọc/ghi local_dict.json và parse JSON trả về từ API dịch; ureq là
+# HTTP client BLOCKING (không cần runtime async), chạy trên thread riêng nên không chặn giao
+# diện. rustls + gzip đã bật mặc định nên HTTPS chạy được ngay.
 serde_json = "1"
-# ureq: HTTP client BLOCKING (không cần async runtime) — được gọi trên thread nền riêng nên không
-# làm đơ giao diện. rustls + gzip bật sẵn mặc định nên HTTPS chạy được ngay.
 ureq = "3"
+
+# Đối chiếu: diff dòng + từ. Cần 2 feature không mặc định: "text" cho TextDiff::from_lines,
+# "inline" cho iter_all_inline_changes (diff cấp từ bên trong các dòng bị thay thế).
+similar = { version = "3", features = ["text", "inline"] }

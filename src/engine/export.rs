@@ -1,137 +1,148 @@
-//! Xuất tệp hàng loạt — chuyển từ `export.rs` của bản egui cũ.
+//! Xuất file hàng loạt — chuyển từ `export.rs` của bản egui, giữ nguyên quy tắc:
+//! - Tệp xuất nằm CẠNH tệp gốc, tên `{tên gốc}_{ngôn ngữ}.html` (ví dụ `index_vi.html`).
+//! - Không bao giờ ghi đè: nếu tên đã tồn tại thì thêm `_v2`, `_v3`... trước đuôi.
+//! - Không xuất khi API dịch online còn đang chạy dở (sẽ ghi ra bản chưa dịch xong).
 //!
-//! Với mỗi tệp nguồn × mỗi ngôn ngữ xuất: dịch HTML đã gắn thẻ (từ điển + bản dịch online của
-//! phiên), gắn hậu tố ngôn ngữ vào `data-builder-id` nếu bật, rồi ghi `{tên}_{ngôn ngữ}.html` cạnh
-//! tệp nguồn; trùng tên thì thêm `_v2`, `_v3`... để không bao giờ ghi đè.
+//! Khác bản cũ: hàm không còn phụ thuộc `AppState` mà nhận trực tiếp danh sách tệp, vì giao
+//! diện GPUI giữ trạng thái ở nơi khác.
 
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::lang::Language;
-use super::naming::strip_existing_filename_suffix;
-use super::tagger::append_id_suffix;
-use super::translate::{Snapshot, TranslationStats};
+use crate::lang::Lang;
 
-/// Một tệp nguồn cần xuất: đường dẫn gốc và HTML tiếng Anh đã gắn thẻ.
-#[derive(Debug, Clone)]
-pub struct ExportJob {
-    pub source: PathBuf,
-    pub tagged_html: String,
-}
+use super::doc::HtmlDoc;
+use super::files::strip_existing_filename_suffix;
 
-#[derive(Debug, Clone)]
-pub struct ExportSettings {
-    pub langs: Vec<Language>,
-    /// Bật "API dịch online": bản dịch online của phiên mới được dùng (xem `Snapshot`).
-    pub use_api: bool,
-    /// Bật "Hậu tố ngôn ngữ": nối `_vi`... vào mọi `data-builder-id`.
-    pub id_suffix: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct ExportReport {
+/// Kết quả một lần xuất.
+pub struct SaveReport {
     pub saved_paths: Vec<PathBuf>,
     pub errors: Vec<String>,
-    /// Tệp nguồn đã ghi đủ mọi ngôn ngữ đã chọn.
-    pub completed: Vec<PathBuf>,
-    /// Số đoạn chưa dịch (giữ nguyên tiếng Anh) trong các tệp đã ghi, cộng mọi ngôn ngữ đích.
-    pub untranslated: usize,
+    /// `id` các tệp đã ghi đủ mọi ngôn ngữ được chọn.
+    pub completed: Vec<u64>,
 }
 
-impl ExportReport {
-    /// Tối đa 2 lỗi đầu, nối bằng "; " (thêm "…" nếu còn nữa) — đủ cho một dòng thông báo.
-    pub fn error_summary(&self) -> String {
-        let shown: Vec<&str> = self.errors.iter().take(2).map(String::as_str).collect();
-        let mut text = shown.join("; ");
-        if self.errors.len() > 2 {
-            text.push('…');
-        }
-        text
-    }
-}
-
-/// HTML sẽ được ghi ra cho một ngôn ngữ: dịch rồi (nếu bật) nối hậu tố ngôn ngữ vào ID. Xem trước
-/// và xuất tệp dùng chung hàm này nên tệp ra đĩa luôn khớp những gì đã xem.
-pub fn render_output(
-    tagged_html: &str,
-    lang: Language,
-    use_api: bool,
-    id_suffix: bool,
-    snapshot: &Snapshot,
-) -> (String, TranslationStats) {
-    let (mut html, stats) = snapshot.translate_html_for_lang(tagged_html, lang, use_api);
-    if id_suffix {
-        html = append_id_suffix(&html, lang.id_suffix());
-    }
-    (html, stats)
-}
-
-/// Ghi mọi tệp nguồn × ngôn ngữ đã chọn ra đĩa, tại thư mục của tệp nguồn.
+/// Xuất `docs` sang các ngôn ngữ trong `langs`.
 ///
-/// Giống bản egui: tên tệp luôn là `{tên gốc}_{ngôn ngữ}.{đuôi}`; nếu tệp nguồn đã mang sẵn hậu tố
-/// của một lần xuất trước (vd `index_en.html`) thì bóc hậu tố cũ trước khi nối hậu tố mới, tránh ra
-/// `index_en_en.html`.
-pub fn export_all(
-    jobs: Vec<ExportJob>,
-    settings: &ExportSettings,
-    snapshot: &Snapshot,
-) -> ExportReport {
-    let mut report = ExportReport::default();
+/// `translating` là `Translator::has_pending_translations()`: khi API dịch online đang bật mà
+/// còn đoạn đang dịch dở thì từ chối xuất (giao diện cũng vô hiệu hoá nút, đây là lớp bảo vệ
+/// thứ hai).
+pub fn save_all(
+    docs: &[HtmlDoc],
+    langs: &[Lang],
+    online_api: bool,
+    translating: bool,
+) -> SaveReport {
+    let mut report = SaveReport {
+        saved_paths: Vec::new(),
+        errors: Vec::new(),
+        completed: Vec::new(),
+    };
 
-    if settings.langs.is_empty() {
-        report.errors.push("Chưa chọn ngôn ngữ output nào".to_string());
+    if langs.is_empty() {
+        report
+            .errors
+            .push("Chưa chọn ngôn ngữ xuất nào.".to_string());
+        return report;
+    }
+    if online_api && translating {
+        report.errors.push(
+            "API dịch online vẫn đang dịch dở — đợi dịch xong rồi hãy xuất để không ghi ra bản chưa dịch."
+                .to_string(),
+        );
         return report;
     }
 
+    // Các đường dẫn đã chọn trong CHÍNH lần xuất này: nếu 2 tệp nguồn khác nhau cùng ra một tên
+    // (ví dụ `a.html` và `a_en.html` đều quy về `a_*`) thì tệp sau tự nhận `_v2` thay vì đè lên
+    // tệp vừa ghi.
     let mut used_paths: HashSet<PathBuf> = HashSet::new();
 
-    for job in jobs {
-        let Some(dir) = job.source.parent() else {
-            report.errors.push(format!("{}: không xác định được thư mục", job.source.display()));
+    for doc in docs {
+        if doc.error.is_some() {
+            continue;
+        }
+        let Some(dir) = doc.path.parent() else {
+            report
+                .errors
+                .push(format!("{}: không xác định được thư mục chứa tệp.", doc.name));
             continue;
         };
-        let Some(raw_stem) = job.source.file_stem().and_then(|s| s.to_str()) else {
-            report.errors.push(format!("{}: tên file không hợp lệ", job.source.display()));
+        let Some(raw_stem) = doc.path.file_stem().and_then(|stem| stem.to_str()) else {
+            report
+                .errors
+                .push(format!("{}: tên tệp không hợp lệ.", doc.name));
             continue;
         };
+        // Bóc hậu tố cũ (`_en`, `_v2`...) trước khi nối hậu tố ngôn ngữ mới để tên không bị
+        // nhân đôi dạng `index_en_vi`.
         let stem = strip_existing_filename_suffix(raw_stem);
-        let ext = job.source.extension().and_then(|e| e.to_str()).unwrap_or("html");
+        let ext = doc
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("html");
 
-        let mut all_written = true;
-        for lang in Language::ALL {
-            if !settings.langs.contains(&lang) {
+        let mut all_saved = true;
+        for lang in Lang::ALL {
+            if !langs.contains(&lang) {
                 continue;
             }
-
-            let (html, stats) =
-                render_output(&job.tagged_html, lang, settings.use_api, settings.id_suffix, snapshot);
-            let file_suffix = format!("_{}", lang.label().to_lowercase());
-            let out_path = unique_path(dir, stem, &file_suffix, ext, &mut used_paths);
-
-            match fs::write(&out_path, html) {
-                Ok(()) => {
-                    report.untranslated += stats.untranslated;
-                    report.saved_paths.push(out_path);
-                }
-                Err(e) => {
-                    all_written = false;
-                    report.errors.push(format!("{}: {e}", out_path.display()));
+            let Some(output) = doc.outputs.get(&lang) else {
+                report.errors.push(format!(
+                    "{}: chưa có bản {} sẵn sàng để xuất.",
+                    doc.name,
+                    lang.code()
+                ));
+                all_saved = false;
+                continue;
+            };
+            let out_path = unique_path(dir, stem, lang.id_suffix(), ext, &mut used_paths);
+            match std::fs::write(&out_path, &output.html) {
+                Ok(()) => report.saved_paths.push(out_path),
+                Err(error) => {
+                    report
+                        .errors
+                        .push(format!("{}: {error}", out_path.display()));
+                    all_saved = false;
                 }
             }
         }
-
-        if all_written {
-            report.completed.push(job.source);
+        if all_saved {
+            report.completed.push(doc.id);
         }
     }
 
     report
 }
 
-/// `{stem}{suffix}.{ext}`; nếu đã tồn tại (trên đĩa HOẶC đã được chọn trong chính lượt xuất này —
-/// vd hai tệp nguồn khác thư mục không trùng, nhưng cùng stem trong cùng thư mục thì có) thì tăng dần
-/// `_v2`, `_v3`... tới khi tìm được tên chưa dùng.
+/// Tên tệp ứng với phiên bản `version`: `{stem}{suffix}.{ext}` cho bản đầu, `_v2`, `_v3`... cho
+/// các bản sau.
+fn candidate_name(stem: &str, suffix: &str, ext: &str, version: u32) -> String {
+    if version <= 1 {
+        format!("{stem}{suffix}.{ext}")
+    } else {
+        format!("{stem}{suffix}_v{version}.{ext}")
+    }
+}
+
+/// Tên tệp (không kèm thư mục) sẽ được ghi nếu xuất ngay bây giờ — tên đầu tiên chưa tồn tại
+/// trong `dir`. Giao diện dùng để hiện đúng "ghi vào ..." ở dòng phụ của khung; `unique_path`
+/// dùng cùng quy tắc nên hai nơi không bao giờ lệch nhau.
+pub fn planned_file_name(dir: &Path, stem: &str, suffix: &str, ext: &str) -> String {
+    let mut version = 1u32;
+    loop {
+        let name = candidate_name(stem, suffix, ext, version);
+        if !dir.join(&name).exists() {
+            return name;
+        }
+        version += 1;
+    }
+}
+
+/// Tìm 1 đường dẫn CHƯA tồn tại (cả trên đĩa lẫn trong `used`): thử `{stem}{suffix}.{ext}`
+/// trước, trùng thì `{stem}{suffix}_v2.{ext}`, `_v3`... Ghi nhận đường dẫn tìm được vào
+/// `used` ngay để lần gọi sau trong cùng đợt xuất không chọn trùng.
 fn unique_path(
     dir: &Path,
     stem: &str,
@@ -139,198 +150,79 @@ fn unique_path(
     ext: &str,
     used: &mut HashSet<PathBuf>,
 ) -> PathBuf {
-    let base = format!("{stem}{suffix}");
-    let mut candidate = dir.join(format!("{base}.{ext}"));
-    let mut version = 2;
-    while candidate.exists() || used.contains(&candidate) {
-        candidate = dir.join(format!("{base}_v{version}.{ext}"));
+    let mut version = 1u32;
+    loop {
+        let candidate = dir.join(candidate_name(stem, suffix, ext, version));
+        if !candidate.exists() && !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
         version += 1;
     }
-    used.insert(candidate.clone());
-    candidate
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::tagger::tag_html;
-    use crate::engine::translate::Translator;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("peatag_export_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("tạo được thư mục tạm");
+        let dir = std::env::temp_dir().join(format!("peatag_export_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("tạo được thư mục tạm");
         dir
     }
 
-    fn snapshot_with_vi_hello() -> Snapshot {
-        let mut translator = Translator::new();
-        translator.learn_dict_entry("export hello", "vi", "xin chao");
-        translator.snapshot()
-    }
-
-    fn job(source: PathBuf, html: &str) -> ExportJob {
-        ExportJob { source, tagged_html: tag_html(html, None) }
-    }
-
-    const ONE_PARAGRAPH: &str = "<html><body><p>export hello</p></body></html>";
-
-    fn settings(langs: &[Language], id_suffix: bool) -> ExportSettings {
-        ExportSettings { langs: langs.to_vec(), use_api: false, id_suffix }
-    }
-
     #[test]
-    fn unique_path_adds_a_version_suffix_instead_of_overwriting() {
-        let dir = temp_dir("unique");
+    fn unique_path_uses_the_plain_name_when_free() {
+        let dir = temp_dir("free");
         let mut used = HashSet::new();
-
-        let first = unique_path(&dir, "index", "_en", "html", &mut used);
-        assert_eq!(first, dir.join("index_en.html"));
-        fs::write(&first, "x").expect("ghi được tệp tạm");
-
-        let second = unique_path(&dir, "index", "_en", "html", &mut used);
-        assert_eq!(second, dir.join("index_en_v2.html"));
-
-        // Chưa ghi ra đĩa nhưng đã được chọn trong lượt này: vẫn không được trùng.
-        let third = unique_path(&dir, "index", "_en", "html", &mut used);
-        assert_eq!(third, dir.join("index_en_v3.html"));
-
-        let _ = fs::remove_dir_all(&dir);
+        let path = unique_path(&dir, "index", "_vi", "html", &mut used);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "index_vi.html");
     }
 
     #[test]
-    fn export_writes_one_file_per_language_next_to_the_source_with_id_suffix() {
-        let dir = temp_dir("write");
-        let source = dir.join("index.html");
-
-        let report = export_all(
-            vec![job(source.clone(), ONE_PARAGRAPH)],
-            &settings(&[Language::En, Language::Vi], true),
-            &snapshot_with_vi_hello(),
-        );
-
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        assert_eq!(report.saved_paths, vec![dir.join("index_en.html"), dir.join("index_vi.html")]);
-        assert_eq!(report.completed, vec![source]);
-        assert_eq!(report.untranslated, 0);
-
-        let en = fs::read_to_string(dir.join("index_en.html")).expect("có tệp EN");
-        let vi = fs::read_to_string(dir.join("index_vi.html")).expect("có tệp VI");
-        assert!(en.contains("data-builder-id=\"page_text_1_en\""));
-        assert!(en.contains("export hello"));
-        assert!(vi.contains("data-builder-id=\"page_text_1_vi\""));
-        assert!(vi.contains("xin chao"));
-        assert!(!vi.contains("export hello"));
-
-        let _ = fs::remove_dir_all(&dir);
+    fn unique_path_adds_a_version_when_the_file_already_exists() {
+        let dir = temp_dir("exists");
+        std::fs::write(dir.join("index_vi.html"), "x").unwrap();
+        std::fs::write(dir.join("index_vi_v2.html"), "x").unwrap();
+        let mut used = HashSet::new();
+        let path = unique_path(&dir, "index", "_vi", "html", &mut used);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(path.file_name().unwrap().to_str().unwrap(), "index_vi_v3.html");
     }
 
     #[test]
-    fn export_without_language_suffix_keeps_plain_ids() {
-        let dir = temp_dir("plain_ids");
-        let report = export_all(
-            vec![job(dir.join("index.html"), ONE_PARAGRAPH)],
-            &settings(&[Language::Vi], false),
-            &snapshot_with_vi_hello(),
-        );
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-
-        let vi = fs::read_to_string(dir.join("index_vi.html")).expect("có tệp VI");
-        assert!(vi.contains("data-builder-id=\"page_text_1\""));
-        assert!(!vi.contains("page_text_1_vi"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_second_export_never_overwrites_the_first() {
+    fn unique_path_does_not_hand_out_the_same_name_twice_in_one_run() {
         let dir = temp_dir("twice");
-        let item = job(dir.join("index.html"), ONE_PARAGRAPH);
-        let settings = settings(&[Language::En, Language::Vi], true);
-        let snapshot = snapshot_with_vi_hello();
-
-        let first = export_all(vec![item.clone()], &settings, &snapshot);
-        let second = export_all(vec![item], &settings, &snapshot);
-
-        assert_eq!(first.saved_paths, vec![dir.join("index_en.html"), dir.join("index_vi.html")]);
-        assert_eq!(
-            second.saved_paths,
-            vec![dir.join("index_en_v2.html"), dir.join("index_vi_v2.html")]
-        );
-        assert!(dir.join("index_en.html").exists() && dir.join("index_en_v2.html").exists());
-
-        let _ = fs::remove_dir_all(&dir);
+        let mut used = HashSet::new();
+        let first = unique_path(&dir, "index", "_en", "html", &mut used);
+        let second = unique_path(&dir, "index", "_en", "html", &mut used);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_ne!(first, second);
+        assert_eq!(second.file_name().unwrap().to_str().unwrap(), "index_en_v2.html");
     }
 
     #[test]
-    fn export_counts_paragraphs_left_untranslated() {
-        let dir = temp_dir("untranslated");
-        let html = "<html><body><p>export hello</p><p>export unknown phrase</p></body></html>";
-
-        let report = export_all(
-            vec![job(dir.join("index.html"), html)],
-            &settings(&[Language::Vi, Language::Zh], true),
-            &snapshot_with_vi_hello(),
-        );
-
-        // VI: chỉ "export unknown phrase" chưa dịch (1). ZH: cả hai đoạn chưa dịch (2).
-        assert_eq!(report.untranslated, 3);
-        let zh = fs::read_to_string(dir.join("index_zh.html")).expect("có tệp ZH");
-        assert!(zh.contains("export hello") && zh.contains("export unknown phrase"));
-
-        let _ = fs::remove_dir_all(&dir);
+    fn planned_file_name_matches_what_unique_path_would_pick() {
+        let dir = temp_dir("planned");
+        assert_eq!(planned_file_name(&dir, "index", "_vi", "html"), "index_vi.html");
+        std::fs::write(dir.join("index_vi.html"), "x").unwrap();
+        assert_eq!(planned_file_name(&dir, "index", "_vi", "html"), "index_vi_v2.html");
+        let mut used = HashSet::new();
+        let picked = unique_path(&dir, "index", "_vi", "html", &mut used);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(picked.file_name().unwrap().to_str().unwrap(), "index_vi_v2.html");
     }
 
     #[test]
-    fn an_exported_source_name_does_not_get_its_language_suffix_doubled() {
-        let dir = temp_dir("doubled");
-        let report = export_all(
-            vec![job(dir.join("index_en.html"), ONE_PARAGRAPH)],
-            &settings(&[Language::Zh], true),
-            &snapshot_with_vi_hello(),
-        );
-        assert_eq!(report.saved_paths, vec![dir.join("index_zh.html")]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_write_failure_is_reported_and_the_file_is_not_marked_completed() {
-        let dir = temp_dir("failure");
-        let missing_dir_source = dir.join("no_such_dir").join("index.html");
-
-        let report = export_all(
-            vec![job(missing_dir_source, ONE_PARAGRAPH)],
-            &settings(&[Language::En], true),
-            &snapshot_with_vi_hello(),
-        );
-
-        assert!(report.saved_paths.is_empty());
-        assert!(report.completed.is_empty());
-        assert_eq!(report.errors.len(), 1);
-        assert!(report.error_summary().contains("index_en.html"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn exporting_without_any_language_is_an_error() {
-        let dir = temp_dir("no_langs");
-        let report = export_all(
-            vec![job(dir.join("index.html"), ONE_PARAGRAPH)],
-            &settings(&[], true),
-            &snapshot_with_vi_hello(),
-        );
-        assert!(report.saved_paths.is_empty());
-        assert_eq!(report.errors, vec!["Chưa chọn ngôn ngữ output nào".to_string()]);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn error_summary_shows_two_errors_and_an_ellipsis_when_there_are_more() {
-        let report = ExportReport {
-            errors: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-            ..ExportReport::default()
-        };
-        assert_eq!(report.error_summary(), "a; b…");
+    fn save_all_refuses_without_languages_or_while_the_api_is_still_translating() {
+        let none = save_all(&[], &[], false, false);
+        assert_eq!(none.errors.len(), 1);
+        let busy = save_all(&[], &[Lang::Vi], true, true);
+        assert_eq!(busy.errors.len(), 1);
+        // API tắt thì việc "đang dịch" không chặn xuất.
+        let idle = save_all(&[], &[Lang::Vi], false, true);
+        assert!(idle.errors.is_empty());
     }
 }

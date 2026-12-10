@@ -1,5 +1,6 @@
 use ego_tree::NodeId;
 use scraper::{Html, Node, Selector};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static TAGGED_SELECTOR: LazyLock<Selector> =
@@ -27,6 +28,19 @@ static TAGGED_SELECTOR: LazyLock<Selector> =
 /// trị 1 attribute đã tồn tại sẵn, nên <b> (hay bất kỳ thẻ con nào) luôn giữ
 /// nguyên vị trí dù nội dung xung quanh nó đổi.
 pub fn apply_translation(tagged_html: &str, resolve: &mut dyn FnMut(&str) -> String) -> String {
+    apply_translation_ordered(tagged_html, resolve).0
+}
+
+/// Như `apply_translation`, nhưng trả thêm `ranks`: với MỖI lần gọi `resolve` (theo đúng thứ tự
+/// gọi — toàn bộ text node trước, rồi toàn bộ thuộc tính), `ranks[k]` là vị trí xuất hiện của
+/// đoạn đó trong chuỗi HTML được serialize (thuộc tính nằm ở thẻ mở nên đứng trước các con của
+/// thẻ và theo đúng thứ tự khai báo; text node theo thứ tự duyệt cây). Giao diện dùng để ghép
+/// trạng thái từng đoạn (khớp từ điển / online / bỏ qua / chưa dịch) với đúng vị trí trên màn
+/// hình mà không phải đoán theo nội dung.
+pub fn apply_translation_ordered(
+    tagged_html: &str,
+    resolve: &mut dyn FnMut(&str) -> String,
+) -> (String, Vec<usize>) {
     let document = Html::parse_document(tagged_html);
 
     // Đọc trước (immutable) toàn bộ target cần dịch — scraper không cho vừa
@@ -53,6 +67,38 @@ pub fn apply_translation(tagged_html: &str, resolve: &mut dyn FnMut(&str) -> Str
             }
         }
     }
+
+    // Vị trí xuất hiện trong chuỗi HTML của từng đoạn cần dịch (xem doc comment trên hàm).
+    let mut pre_order: HashMap<NodeId, usize> = HashMap::new();
+    for (position, node) in document.tree.root().descendants().enumerate() {
+        pre_order.insert(node.id(), position);
+    }
+    let mut keys: Vec<(usize, usize)> = Vec::with_capacity(text_targets.len() + attr_targets.len());
+    for node_id in &text_targets {
+        keys.push((pre_order.get(node_id).copied().unwrap_or(usize::MAX), 0));
+    }
+    for (node_id, attr_name) in &attr_targets {
+        let position = pre_order.get(node_id).copied().unwrap_or(usize::MAX);
+        let target_local = html5ever::LocalName::from(*attr_name);
+        let attr_index = document
+            .tree
+            .get(*node_id)
+            .and_then(|node_ref| match node_ref.value() {
+                Node::Element(element) => element
+                    .attrs
+                    .iter()
+                    .position(|(name, _)| name.local == target_local),
+                _ => None,
+            })
+            .unwrap_or(0);
+        keys.push((position, attr_index));
+    }
+    let mut sorted_keys = keys.clone();
+    sorted_keys.sort_unstable();
+    let ranks: Vec<usize> = keys
+        .iter()
+        .map(|key| sorted_keys.binary_search(key).unwrap_or(0))
+        .collect();
 
     // Từ đây document không còn bị .select() mượn nữa nên mutate trực tiếp
     // qua document.tree (public field) được — TreeSink của Phần 3 không dùng
@@ -93,7 +139,7 @@ pub fn apply_translation(tagged_html: &str, resolve: &mut dyn FnMut(&str) -> Str
         }
     }
 
-    document.html()
+    (document.html(), ranks)
 }
 
 #[cfg(test)]

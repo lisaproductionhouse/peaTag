@@ -1,11 +1,10 @@
-//! peaTag – giao diện desktop (GPUI)
-//! Lượt 2: nạp tệp HTML thật, gắn data-builder-id / data-editable, kế thừa ID ở chế độ Cập nhật.
-//! Dịch, xem trước từng dòng và xuất tệp được nối ở các lượt kế tiếp.
+//! peaTag – gắn thẻ HTML, kế thừa ID và dịch đa ngôn ngữ. Giao diện desktop viết bằng GPUI;
+//! toàn bộ xử lý nằm trong `engine` (không phụ thuộc giao diện).
 
 mod app;
 mod assets;
 mod engine;
-mod model;
+mod lang;
 mod theme;
 mod ui;
 

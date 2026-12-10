@@ -65,13 +65,6 @@ pub fn tag_html(new_html: &str, old_html: Option<&str>) -> String {
     document.html()
 }
 
-/// Bóc hậu tố ngôn ngữ đã biết (`_en`, `_vi`, `_zh`, `_ja`) khỏi một `data-builder-id`.
-/// Bổ sung so với bản egui cũ: chỉ bọc lại `detect::strip_known_lang_suffix` để các module
-/// khác (so sánh bản đã xuất với bản mới) dùng chung đúng một quy tắc bóc hậu tố.
-pub fn base_builder_id(id: &str) -> &str {
-    detect::strip_known_lang_suffix(id)
-}
-
 /// Nối `suffix` (vd "_en") vào cuối MỌI `data-builder-id` đã có trong `html`.
 /// Dùng cho Phần 5 khi checkbox "Thêm hậu tố ngôn ngữ vào ID" bật, để Web
 /// Builder phân biệt được id của từng bản ngôn ngữ (vd `main_paragraph_1_en`
@@ -126,6 +119,19 @@ pub fn append_id_suffix(html: &str, suffix: &str) -> String {
     }
 
     document.html()
+}
+
+/// Danh sách `data-builder-id` có trong `html` theo thứ tự xuất hiện, ĐÃ bóc hậu tố ngôn ngữ
+/// (`_en`/`_vi`/`_zh`/`_ja`). Giao diện dùng để đếm phần tử thêm/xoá giữa bản đã xuất và bản
+/// mới khi không có bản đã xuất tiếng Anh để so nội dung.
+pub fn builder_ids(html: &str) -> Vec<String> {
+    let selector = scraper::Selector::parse("[data-builder-id]").expect("selector tĩnh hợp lệ");
+    let document = Html::parse_document(html);
+    document
+        .select(&selector)
+        .filter_map(|el| el.value().attr("data-builder-id"))
+        .map(|id| detect::strip_known_lang_suffix(id).to_string())
+        .collect()
 }
 
 fn make_attr(name: &str, value: &str) -> Attribute {
